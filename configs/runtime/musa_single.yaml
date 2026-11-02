@@ -1,0 +1,16 @@
+base: kernelbench_paths
+description: Single MUSA device runtime (torch_musa + torchada + mcc).
+# MUSA evaluation is serial: one device, one evaluator at a time.
+device_mode: single
+device_type: musa
+device: "musa:0"
+musa_visible_devices: "0"
+# The CUDA visibility variable is deliberately not used by this profile.
+cuda_visible_devices:
+# Point this at the MUSA evaluation checkout that contains both KernelBench/
+# and src/kernelbench (the torchada/mcc fork). Override per host with
+# KERNELWEAVER_KERNELBENCH_ROOT or --kernelbench-root.
+kernelbench_root: ${KERNELWEAVER_KERNELBENCH_ROOT:-KernelBench}
+# Static, tier-aware audit before compiling is the MUSA default. Set to false
+# only when the KernelBench checkout does not implement static_check.
+kernelbench_static_check: true

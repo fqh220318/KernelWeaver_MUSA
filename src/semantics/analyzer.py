@@ -97,8 +97,9 @@ class SemanticAnalyzer:
         for anchor in anchors:
             if anchor.region_role == "forward" and anchor.semantic_type != "unknown":
                 names.append(anchor.anchor_name)
-        if backend == "cuda":
-            for required in ["cuda_cu", "cuda_cpp"]:
+        if backend in {"cuda", "musa"}:
+            required_regions = ["cuda_cu", "cuda_cpp"] if backend == "cuda" else ["musa_cu", "musa_cpp"]
+            for required in required_regions:
                 if any(anchor.anchor_name == required for anchor in anchors):
                     names.append(required)
         else:
@@ -122,7 +123,11 @@ def _forward_step_source(anchor_name: str, forward_steps: list[str]) -> str:
 
 
 def _non_forward_type(anchor_name: str) -> str:
-    if anchor_name.startswith("cuda_") or anchor_name.endswith("_kernel"):
+    if (
+        anchor_name.startswith(("cuda_", "musa_"))
+        or anchor_name.endswith("_kernel")
+        or anchor_name == "musa_library"
+    ):
         return "backend_kernel_region"
     if anchor_name == "helpers":
         return "helper_region"
@@ -134,7 +139,11 @@ def _non_forward_type(anchor_name: str) -> str:
 def _anchor_priority(anchor_name: str, role: str, semantic_type: str) -> int:
     if role == "forward" and semantic_type != "unknown":
         return 5
-    if anchor_name.startswith("cuda_") or anchor_name.endswith("_kernel"):
+    if (
+        anchor_name.startswith(("cuda_", "musa_"))
+        or anchor_name.endswith("_kernel")
+        or anchor_name == "musa_library"
+    ):
         return 4
     if role == "forward":
         return 3
@@ -180,24 +189,34 @@ def _intents_for(op_type: str, target_anchors: list[str], backend: str) -> list[
 def _backend_hints_for(op_type: str) -> dict[str, list[str]]:
     common = {
         "cuda": ["keep ModelNew I/O unchanged", "edit cuda_cu/cuda_cpp plus the forward call site"],
+        "musa": [
+            "keep ModelNew I/O unchanged",
+            "edit musa_cu/musa_cpp plus the forward call site",
+            "compile through kernelbench.musa_extension.load_inline (mcc), never torch.utils.cpp_extension",
+        ],
         "triton": ["use block programs over flattened or tiled tensors", "mask boundary elements"],
         "tilelang": ["map the computation to explicit tiles and buffers", "keep launch wiring inside kernel anchors"],
         "cute": ["describe tile layouts explicitly", "keep tensor layout assumptions local"],
     }
     if op_type == "elementwise":
         common["cuda"] += ["use one thread per element", "prefer a grid-stride loop"]
+        common["musa"] += ["use one thread per element", "prefer a grid-stride loop"]
         common["triton"] += ["use tl.arange blocks over contiguous elements"]
     elif op_type == "reduction":
         common["cuda"] += ["use block or warp reductions", "preserve the reduced dimension"]
+        common["musa"] += ["use block or warp reductions", "preserve the reduced dimension"]
         common["triton"] += ["use tl.sum/tl.max over the block axis"]
     elif op_type == "normalization":
         common["cuda"] += ["compute statistics over the exact normalized axes", "fuse affine transform when present"]
+        common["musa"] += ["compute statistics over the exact normalized axes", "fuse affine transform when present"]
         common["triton"] += ["keep mean/variance axes explicit"]
     elif op_type == "matmul":
         common["cuda"] += ["use tiled GEMM structure", "preserve strides and matrix dimensions"]
+        common["musa"] += ["use tiled GEMM structure", "preserve strides and matrix dimensions"]
         common["triton"] += ["use block_m/block_n/block_k tiling"]
     elif op_type in {"convolution", "pooling"}:
         common["cuda"] += ["preserve NCHW layout unless explicitly transformed", "guard boundary indices"]
+        common["musa"] += ["preserve NCHW layout unless explicitly transformed", "guard boundary indices"]
         common["triton"] += ["use masks for spatial boundaries"]
     return common
 

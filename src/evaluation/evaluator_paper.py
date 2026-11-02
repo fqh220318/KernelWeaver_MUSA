@@ -2,14 +2,21 @@ from __future__ import annotations
 
 """KernelBench evaluator aligned with the official open-source helpers."""
 
+import inspect
 import multiprocessing
 import os
 import sys
 from pathlib import Path
 from typing import Any, Callable
 
-from ..backends import is_supported_kernelbench_backend, normalize_backend, supported_kernelbench_backends_text
+from ..backends import (
+    is_musa_backend,
+    is_supported_kernelbench_backend,
+    normalize_backend,
+    supported_kernelbench_backends_text,
+)
 from ..models import EvaluationResult, StarkConfig, TaskSpec
+from . import musa_runtime
 from .base import PRIMARY_REFERENCE, REFERENCE_MODES, Evaluator, _build_speedups, _failure_result, _require_torch, _success_result
 
 
@@ -26,11 +33,7 @@ def _load_official_kernelbench_symbols(task: TaskSpec | None = None) -> tuple[Ca
 
 
 def _ensure_kernelbench_on_sys_path(task: TaskSpec | None = None) -> None:
-    candidates: list[Path] = []
-    if task is not None and getattr(task, "source_root", None):
-        source_root = Path(str(task.source_root))
-        candidates.extend([source_root / "src", source_root])
-    for candidate in candidates:
+    for candidate in musa_runtime.source_root_candidates(task):
         candidate_str = str(candidate)
         if candidate.exists() and candidate_str not in sys.path:
             sys.path.insert(0, candidate_str)
@@ -69,54 +72,104 @@ class KernelBenchPaperEvaluator(Evaluator):
             )
 
         torch = _require_torch()
-        if not torch.cuda.is_available():
-            return _failure_result("runtime", "runtime_error", "runtime_error[cuda]: CUDA is not available")
+        environment_logs: list[str] = []
+        if is_musa_backend(backend):
+            # Never use torch.cuda.is_available() here: on torch_musa + torchada
+            # it is deliberately not patched and returns False on a healthy
+            # MUSA device (see the evaluation repo's src/kernelbench/gpu.py).
+            _ensure_kernelbench_on_sys_path(task)
+            try:
+                environment = musa_runtime.probe_musa_environment(config.device)
+            except musa_runtime.MusaEnvironmentError as exc:
+                result = _failure_result(
+                    "runtime",
+                    "musa_environment_error",
+                    f"musa_environment_error: {exc}",
+                    "musa_environment=unresolved",
+                )
+                # No code was compiled and no device was proven to be MUSA:
+                # do not let a downstream consumer read this as "compiled".
+                result.compile_ok = False
+                return result
+            environment_logs = musa_runtime.snapshot_logs(environment)
+            device = environment.device
+        else:
+            if not torch.cuda.is_available():
+                return _failure_result("runtime", "runtime_error", "runtime_error[cuda]: CUDA is not available")
+            requested_device = config.device or f"cuda:{torch.cuda.current_device()}"
+            device = torch.device(requested_device)
 
         try:
             eval_kernel_against_ref, measure_ref_program_time = _load_official_kernelbench_symbols(task)
         except Exception as exc:
-            return _failure_result("compile", "paper_evaluator_import_error", f"paper_evaluator_import_error: {exc}")
-
-        device = torch.device(f"cuda:{torch.cuda.current_device()}")
-        eval_precision, ref_precision = _precision_settings(torch, backend)
-        try:
-            official_result = eval_kernel_against_ref(
-                original_model_src=task.reference_code,
-                custom_model_src=code,
-                seed_num=config.seed,
-                num_correct_trials=config.num_correct_trials,
-                num_perf_trials=config.num_perf_trials,
-                measure_performance=True,
-                timing_method=config.timing_method,
-                verbose=config.verbose,
-                device=device,
-                backend=backend,
-                precision=eval_precision,
-                check_for_excessive_speedup=False,
+            return _failure_result(
+                "compile",
+                "paper_evaluator_import_error",
+                f"paper_evaluator_import_error: {exc}",
+                *environment_logs,
             )
+
+        static_audit = _static_audit_enabled(config, backend)
+        eval_precision, ref_precision = _precision_settings(torch, backend)
+        eval_kwargs: dict[str, Any] = {
+            "original_model_src": task.reference_code,
+            "custom_model_src": code,
+            "seed_num": config.seed,
+            "num_correct_trials": config.num_correct_trials,
+            "num_perf_trials": config.num_perf_trials,
+            "measure_performance": True,
+            "timing_method": config.timing_method,
+            "verbose": config.verbose,
+            "device": device,
+            "backend": backend,
+            "precision": eval_precision,
+            "check_for_excessive_speedup": False,
+        }
+        if static_audit:
+            if _accepts_keyword(eval_kernel_against_ref, "static_check"):
+                eval_kwargs["static_check"] = True
+                environment_logs.append("static_audit=requested")
+            else:
+                environment_logs.append("static_audit=unsupported_by_kernelbench")
+        try:
+            official_result = eval_kernel_against_ref(**eval_kwargs)
         except Exception as exc:
-            failure_stage, failure_type = _paper_exception_stage(torch, exc)
-            return _failure_result(failure_stage, failure_type, f"paper_eval_error: {exc}")
+            failure_stage, failure_type = _paper_exception_stage(torch, exc, backend=backend)
+            return _failure_result(
+                failure_stage,
+                failure_type,
+                f"paper_eval_error: {exc}",
+                *environment_logs,
+            )
 
         if official_result is None:
             return _failure_result(
                 "compile",
                 "paper_eval_retryable_compile_error",
                 "paper_eval returned None; official KernelBench treats this as a retryable compile/load failure.",
+                *environment_logs,
             )
 
         metadata = dict(getattr(official_result, "metadata", {}) or {})
         if not bool(getattr(official_result, "compiled", False)):
+            if metadata.get("static_audit_errors"):
+                return _failure_result(
+                    "compile", "static_audit_error", *environment_logs, *_metadata_logs(metadata)
+                )
             failure_type = str(metadata.get("compilation_error_name") or "compile_error")
-            return _failure_result("compile", failure_type, *_metadata_logs(metadata))
+            return _failure_result(
+                "compile", failure_type, *environment_logs, *_metadata_logs(metadata)
+            )
 
         if not bool(getattr(official_result, "correctness", False)):
-            failure_stage, failure_type = _paper_failure_from_metadata(metadata)
-            return _failure_result(failure_stage, failure_type, *_metadata_logs(metadata))
+            failure_stage, failure_type = _paper_failure_from_metadata(metadata, backend=backend)
+            return _failure_result(
+                failure_stage, failure_type, *environment_logs, *_metadata_logs(metadata)
+            )
 
         candidate_runtime = _seconds_from_milliseconds(getattr(official_result, "runtime", None))
         if candidate_runtime is None:
-            logs = _metadata_logs(metadata)
+            logs = [*environment_logs, *_metadata_logs(metadata)]
             logs.append("paper_eval_missing_runtime=true")
             return _failure_result("runtime", "runtime_error", *logs)
 
@@ -139,6 +192,7 @@ class KernelBenchPaperEvaluator(Evaluator):
             speedups=speedups,
             primary_reference=primary_reference,
         )
+        result.logs.extend(environment_logs)
         result.logs.extend(_metadata_logs(metadata))
         return result
 
@@ -218,22 +272,51 @@ class KernelBenchPaperEvaluator(Evaluator):
         return _seconds_from_milliseconds(stats.get("mean"))
 
 
+def _static_audit_enabled(config: StarkConfig, backend: str) -> bool:
+    configured = getattr(config, "kernelbench_static_check", None)
+    if configured is not None:
+        return bool(configured)
+    # Backend default: MUSA runs the tier-aware static audit before compiling;
+    # every other backend keeps the historical behavior.
+    return is_musa_backend(backend)
+
+
+def _accepts_keyword(function: Callable[..., Any], keyword: str) -> bool:
+    try:
+        return keyword in inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _precision_settings(torch, backend: str) -> tuple[Any, str]:
     if backend in {"tilelang", "cute"}:
         return torch.bfloat16, "bf16"
     return torch.float32, "fp32"
 
 
-def _paper_exception_stage(torch, exc: Exception) -> tuple[str, str]:
+def _is_out_of_memory(torch, exc: Exception, backend: str) -> bool:
+    oom_type = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
+    if oom_type is not None and isinstance(exc, oom_type):
+        return True
+    if is_musa_backend(backend):
+        musa_type = getattr(getattr(torch, "musa", None), "OutOfMemoryError", None)
+        if musa_type is not None and isinstance(exc, musa_type):
+            return True
+    return "out of memory" in str(exc).lower()
+
+
+def _paper_exception_stage(torch, exc: Exception, backend: str = "cuda") -> tuple[str, str]:
     message = str(exc).lower()
     error_name = exc.__class__.__name__.lower()
-    if isinstance(exc, torch.cuda.OutOfMemoryError) or "out of memory" in message:
-        return "runtime", "cuda_out_of_memory"
+    if _is_out_of_memory(torch, exc, backend):
+        return "runtime", ("musa_out_of_memory" if is_musa_backend(backend) else "cuda_out_of_memory")
     if _looks_like_compile_failure(message):
-        return "compile", "cuda_compile_error"
+        return "compile", ("musa_compile_error" if is_musa_backend(backend) else "cuda_compile_error")
     runtime_markers = (
         "cuda error:",
         "cuda kernel launch",
+        "musa error:",
+        "musa kernel launch",
         "device-side",
         "illegal memory access",
         "misaligned address",
@@ -246,7 +329,9 @@ def _paper_exception_stage(torch, exc: Exception) -> tuple[str, str]:
     return "compile", error_name or "paper_eval_error"
 
 
-def _paper_failure_from_metadata(metadata: dict[str, Any]) -> tuple[str, str]:
+def _paper_failure_from_metadata(metadata: dict[str, Any], backend: str = "cuda") -> tuple[str, str]:
+    if metadata.get("static_audit_errors"):
+        return "compile", "static_audit_error"
     # KernelBench imports ModelNew before its load_inline extension is built.
     # A lazy nvcc/ninja failure therefore arrives under runtime_error metadata
     # even though the candidate never produced an executable CUDA kernel.
@@ -261,7 +346,7 @@ def _paper_failure_from_metadata(metadata: dict[str, Any]) -> tuple[str, str]:
         )
     ).lower()
     if _looks_like_compile_failure(diagnostic):
-        return "compile", "cuda_compile_error"
+        return "compile", ("musa_compile_error" if is_musa_backend(backend) else "cuda_compile_error")
     if metadata.get("runtime_error") is not None or metadata.get("runtime_error_name") is not None:
         return "runtime", str(metadata.get("runtime_error_name") or "runtime_error")
     if metadata.get("correctness_issue") is not None or metadata.get("correctness_issue_name") is not None:
@@ -279,12 +364,21 @@ def _looks_like_compile_failure(message: str) -> bool:
         "ptxas error",
         "compilation error",
         "failed: cuda.cuda.o",
+        "musa extension build failed",
+        "mcc fatal",
+        "musa_extension",
+        "fatal error: musa",
     )
     return any(marker in message for marker in compile_markers)
 
 
 def _metadata_logs(metadata: dict[str, Any]) -> list[str]:
     ordered_keys = [
+        "tier",
+        "hardware",
+        "device",
+        "static_audit_errors",
+        "static_audit_warnings",
         "compilation_error_name",
         "compilation_error",
         "runtime_error_name",

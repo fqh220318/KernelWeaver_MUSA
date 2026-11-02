@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from ..backends import is_cute_backend, is_native_cuda_backend, is_tilelang_backend, normalize_backend
+from ..backends import is_cute_backend, is_musa_backend, is_native_cuda_backend, is_tilelang_backend, normalize_backend
 from ..models import AgentContext, AnchorEdit, PlanProposal, SearchNode, TaskSpec
 from ..experiment.resource_cost import http_attempt, normalize_usage
 from ..semantics import semantic_profile_to_prompt_dict
@@ -790,6 +790,10 @@ def _kernelbench_anchor_hint(task: TaskSpec) -> str:
     anchors = extract_anchor_names(task.source_code)
     if is_native_cuda_backend(task.backend):
         return "helpers/cuda_cpp/cuda_cu/init_body/forward_stmt_* anchors"
+    if is_musa_backend(task.backend):
+        if "musa_cpp" in anchors or "musa_cu" in anchors:
+            return "helpers/musa_cpp/musa_cu/init_body/forward_stmt_* anchors"
+        return "helpers/musa_library/init_body/forward_stmt_* anchors"
     if is_tilelang_backend(task.backend):
         if any(anchor.startswith("forward_stmt_") for anchor in anchors):
             return "helpers/tilelang_kernel/init_body/forward_stmt_* anchors"
@@ -807,6 +811,18 @@ def _kernelbench_backend_hint(task: TaskSpec, role: str) -> str:
     backend = normalize_backend(task.backend)
     if is_native_cuda_backend(backend):
         return ""
+    if is_musa_backend(backend):
+        if role == "plan":
+            return (
+                " Treat this as a MUSA A-tier device-kernel task: keep ModelNew and evaluator I/O unchanged, "
+                "put the .mu device source inside musa_cu and pybind exports inside musa_cpp, and compile only "
+                "through kernelbench.musa_extension.load_inline (mcc)."
+            )
+        return (
+            " Treat this as a MUSA A-tier device-kernel task: return executable Python using torch, "
+            "keep ModelNew and evaluator I/O unchanged, do not import torch.utils.cpp_extension, and place "
+            "the device kernel / host wrapper in the grounded musa_cu/musa_cpp regions."
+        )
     if is_tilelang_backend(backend):
         if role == "plan":
             return (
@@ -842,19 +858,25 @@ def _kernelbench_backend_hint(task: TaskSpec, role: str) -> str:
 
 def _kernelbench_profile_hint(task: TaskSpec, role: str) -> str:
     tags = set(task.tags)
-    if is_native_cuda_backend(task.backend):
+    if is_native_cuda_backend(task.backend) or is_musa_backend(task.backend):
         index_safety = (
             " Use int64_t (or another proven 64-bit type) for numel, flattened indices, offsets, strides, and their intermediate arithmetic; "
             "KernelBench tensors can exceed INT32_MAX elements. Bounds-check every global-memory access and surface launch errors promptly."
         )
+        device_label = "CUDA" if is_native_cuda_backend(task.backend) else "MUSA"
+        anchor_path = (
+            "helpers/cuda_cpp/cuda_cu/init_body/forward_stmt_*"
+            if is_native_cuda_backend(task.backend)
+            else "helpers/musa_cpp/musa_cu/init_body/forward_stmt_*"
+        )
         if role == "plan":
             return (
-                " Treat this as a native CUDA extension task: keep the scaffold intact, preserve the ModelNew interface, "
-                "and propose grounded edits that stay inside helpers/cuda_cpp/cuda_cu/init_body/forward_stmt_*."
+                f" Treat this as a native {device_label} extension task: keep the scaffold intact, preserve the ModelNew interface, "
+                f"and propose grounded edits that stay inside {anchor_path}."
                 + index_safety
             )
         return (
-            " Treat this as a native CUDA extension task: preserve the pybind binding surface, keep CUDA kernel launch assumptions explicit, "
+            f" Treat this as a native {device_label} extension task: preserve the pybind binding surface, keep {device_label} kernel launch assumptions explicit, "
             "and restrict edits to the grounded regions only."
             + index_safety
         )

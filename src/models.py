@@ -214,7 +214,13 @@ class StarkConfig:
     num_perf_trials: int = 20
     paper_num_warmup: int = 5
     paper_discard_first: int = 1
+    # Backend-neutral device override (e.g. "musa:0"). None keeps the
+    # evaluator's backend-specific default.
+    device: str | None = None
     timing_method: str = "cuda_event"
+    # None means "backend default": MUSA audits statically before compiling,
+    # every other backend keeps the historical behavior (no extra audit).
+    kernelbench_static_check: bool | None = None
     reference_modes: list[str] = field(default_factory=lambda: ["torch_eager"])
     # Hard wall-clock guard for one isolated KernelBench evaluation. This is
     # backend-neutral and covers compilation, correctness, and measurement.

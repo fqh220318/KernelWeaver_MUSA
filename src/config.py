@@ -18,7 +18,7 @@ from typing import Any
 
 import yaml
 
-from .backends import KERNELBENCH_BACKENDS
+from .backends import KERNELBENCH_BACKENDS, normalize_backend, supported_kernelbench_backends_text
 
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[1]
@@ -134,6 +134,21 @@ def workflow_choices(path: str | Path | None = None) -> list[str]:
 def backend_choices(path: str | Path | None = None) -> list[str]:
     del path
     return list(_BACKENDS)
+
+
+def validate_backend(name: str | None) -> str:
+    """Normalize a backend name and reject unknown ones with a stable message.
+
+    Both the CLI and the YAML experiment profiles go through this helper so a
+    typo cannot silently fall back to another backend (``musa`` in particular
+    must never be normalized to ``cuda``).
+    """
+    normalized = normalize_backend(name)
+    if normalized not in _BACKENDS:
+        raise ValueError(
+            f"Unsupported backend: {name!r}. Supported backends: {supported_kernelbench_backends_text()}."
+        )
+    return normalized
 
 
 def experiment_choices(path: str | Path | None = None) -> list[str]:

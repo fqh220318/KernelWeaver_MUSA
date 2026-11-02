@@ -17,6 +17,8 @@ dist/
 # Generated experiment data and downloaded dependencies
 /runs/*
 !/runs/.gitkeep
+/runs_musa_kw/*
+!/runs_musa_kw/.gitkeep
 /models/
 /external/
 *.log

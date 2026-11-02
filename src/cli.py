@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,7 @@ from .config import (
     search_profile,
     search_profile_choices,
     task_profile_choices,
+    validate_backend,
     workflow_choices,
 )
 from .core.loader import KernelBenchLoader
@@ -216,9 +218,9 @@ def _resolve_provider_name(args: argparse.Namespace, run_name: str) -> str:
 
 def _resolve_backend(args: argparse.Namespace, run_name: str) -> str:
     if getattr(args, "backend", None):
-        return str(args.backend)
+        return validate_backend(args.backend)
     experiment = experiment_profile(run_name)
-    return str(experiment.get("backend", default_setting("backend")))
+    return validate_backend(experiment.get("backend", default_setting("backend")))
 
 
 def _resolve_workflow(args: argparse.Namespace, run_name: str) -> str:
@@ -281,12 +283,29 @@ def _resolve_provider_routing(args: argparse.Namespace, run_name: str) -> dict[s
     }
 
 
+def _apply_runtime_device_env(runtime_settings: dict[str, Any]) -> None:
+    """Export only the visibility variable that belongs to the runtime profile.
+
+    ``musa_single`` sets ``device_type: musa``; exporting CUDA_VISIBLE_DEVICES
+    there would be misleading on a box where torch.cuda is an alias shim, and
+    the MUSA evaluator uses the MUSA variable.  Existing CUDA profiles have no
+    ``device_type`` and keep the original behavior.
+    """
+    device_type = str(runtime_settings.get("device_type") or "").strip().lower()
+    if device_type == "musa":
+        musa_visible = runtime_settings.get("musa_visible_devices")
+        if musa_visible is not None and "MUSA_VISIBLE_DEVICES" not in os.environ:
+            os.environ["MUSA_VISIBLE_DEVICES"] = str(musa_visible)
+        return
+    if runtime_settings.get("cuda_visible_devices") and "CUDA_VISIBLE_DEVICES" not in os.environ:
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(runtime_settings["cuda_visible_devices"])
+
+
 def _build_provider(args: argparse.Namespace, run_name: str):
     routing = _resolve_provider_routing(args, run_name)
     search_settings = search_profile(_resolve_search_name(args, run_name))
     runtime_settings = _resolve_runtime_settings(args, run_name)
-    if runtime_settings.get("cuda_visible_devices") and "CUDA_VISIBLE_DEVICES" not in __import__("os").environ:
-        __import__("os").environ["CUDA_VISIBLE_DEVICES"] = str(runtime_settings["cuda_visible_devices"])
+    _apply_runtime_device_env(runtime_settings)
 
     def _provider_overrides() -> dict[str, Any]:
         return {
@@ -359,6 +378,7 @@ def _build_config(args: argparse.Namespace, run_name: str) -> StarkConfig:
     search_settings = search_profile(search_name)
     evaluator_settings = evaluator_profile(evaluator_name)
     measure_settings = measurement_profile(measurement_name)
+    runtime_settings = _resolve_runtime_settings(args, run_name)
     semantics_settings = _resolve_semantics_settings(run_name)
     max_attempts = int(getattr(args, "max_attempts", None) or search_settings.get("max_attempts", 6))
     epsilon = float(getattr(args, "epsilon", None) if getattr(args, "epsilon", None) is not None else search_settings.get("epsilon", 0.4))
@@ -402,7 +422,12 @@ def _build_config(args: argparse.Namespace, run_name: str) -> StarkConfig:
         num_perf_trials=int(measure_settings.get("num_perf_trials", 10)),
         paper_num_warmup=int(measure_settings.get("paper_num_warmup", 5)),
         paper_discard_first=int(measure_settings.get("paper_discard_first", 1)),
+        device=(str(runtime_settings["device"]) if runtime_settings.get("device") else None),
         timing_method=str(measure_settings.get("timing_method", "cuda_event")),
+        kernelbench_static_check=(
+            bool(runtime_settings["kernelbench_static_check"])
+            if "kernelbench_static_check" in runtime_settings else None
+        ),
         reference_modes=list(evaluator_settings.get("reference_modes") or ["torch_eager"]),
         paper_eval_timeout_seconds=int(evaluator_settings.get("paper_eval_timeout_seconds", 900)),
         semantics_enabled=semantics_settings["enabled"],
