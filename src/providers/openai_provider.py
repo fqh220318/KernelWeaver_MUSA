@@ -830,7 +830,11 @@ def _musa_eval_task_prompt_suffix(task: TaskSpec, role: str) -> str:
             "selected_path='fused_library'; record 'library_composition' only when you genuinely chain multiple "
             "separate library ops; record 'custom_fallback' only when you launch your own __global__ kernel. "
             "The public case manifests for these B-tier tasks declare expected_path=fused_library, so use one "
-            "fused library primitive and record fused_library unless the task package explicitly says otherwise."
+            "fused library primitive and record fused_library unless the task package explicitly says otherwise. "
+            "The scaffold forward contains a PLACEHOLDER comment line; you MUST replace it with a real "
+            "_stark_dispatch_trace('<selected_path>') statement at the same indentation, and you MUST replace the "
+            "baseline fallback with the fused library implementation. Leaving the placeholder or the fallback "
+            "untouched produces an empty or misleading trace and fails the judge."
         )
     else:
         anchor_hint = (

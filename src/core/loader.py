@@ -506,7 +506,10 @@ class KernelBenchLoader:
             level=1,
             forward_intro=[
                 "# Baseline fallback keeps the official PyTorch forward path.",
-                '# After choosing a library path, call _stark_dispatch_trace("library_composition") once per forward.',
+                "# REQUIRED B-tier submission: replace this baseline fallback with ONE fused library call",
+                "# (for example torch.nn.functional.scaled_dot_product_attention for attention tasks), then",
+                "# replace the next placeholder comment with the real trace call:",
+                "# PLACEHOLDER (replace this comment line): _stark_dispatch_trace('<selected_path>')",
             ],
             include_reference_helpers=True,
         )
