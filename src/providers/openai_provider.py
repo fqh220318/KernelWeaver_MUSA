@@ -854,12 +854,13 @@ def _musa_eval_task_prompt_suffix(task: TaskSpec, role: str) -> str:
         return (
             base
             + contract
-            + " Restrict edits to the requested anchored regions, keep the scaffold outside those regions "
-            + "unchanged, preserve ModelNew and the evaluator contract, and never emit a full-module rewrite. "
+            + " Apply the requested anchored edits yourself, keep the scaffold outside those regions "
+            + "unchanged, preserve ModelNew and the evaluator contract, and return the complete updated "
+            + "model_new.py module. Never return JSON, a patch list, an edit plan, or only the changed region. "
             + "Debug routing: static-audit failures mean the core path still uses library/host computation; "
             + "build failures usually mean a missing m.def export, a wrong musa include, or a launch mismatch; "
             + "correctness failures usually mean boundary handling for non-aligned M/N/K or missing fp32 "
-            + "accumulation. Return the requested region-patch JSON only; do not include markdown fences or prose."
+            + "accumulation. Return the complete updated Python source code only, without markdown fences or prose."
         )
     if role == "search":
         return (
