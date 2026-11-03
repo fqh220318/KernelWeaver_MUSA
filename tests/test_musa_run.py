@@ -165,6 +165,7 @@ class MusaTraceScaffoldTests(unittest.TestCase):
         self.assertIn('"KB_DISPATCH_CASE_ID"', source)
         self.assertIn("import json", source)
         self.assertIn("import os", source)
+        self.assertIn("import math", source)
         self.assertNotIn("kernelbench.musa_extension", source)
         compile(source, str(self.root / "scaffold.py"), "exec")
 

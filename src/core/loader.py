@@ -524,8 +524,12 @@ class KernelBenchLoader:
         if str(tier or "").strip().startswith("B"):
             # The B-tier dispatch trace needs JSON serialization and environment
             # access.  Both are stdlib plumbing in the judge's import whitelist;
-            # hashlib is deliberately absent (A-tier only).
-            required.extend(["import json", "import os"])
+            # hashlib is deliberately absent (A-tier only).  ``math`` backs the
+            # explicit-scale guidance for torch_musa's fused
+            # ``scaled_dot_product_attention`` (``scale=1.0/math.sqrt(...)``):
+            # guarantee it here instead of relying on the model to add the
+            # import itself, which failed intermittently (2026-11-04).
+            required.extend(["import json", "import os", "import math"])
         else:
             required.extend(
                 [
