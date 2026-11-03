@@ -44,6 +44,7 @@ class ProblemInfo:
     description: str
     imports_block: str
     class_preamble: str
+    helper_methods: str
     init_signature: str
     init_body: str
     forward_signature: str
@@ -178,6 +179,7 @@ class KernelBenchLoader:
             description=ast.get_docstring(model_class) or path.stem.replace("_", " "),
             imports_block=self._extract_imports(source, module),
             class_preamble=self._extract_class_preamble(source, model_class),
+            helper_methods=self._extract_helper_methods(source, model_class),
             init_signature=self._extract_signature(source, init_node),
             init_body=self._extract_body(source, init_node, drop_super_init=True),
             forward_signature=self._extract_signature(source, forward_node),
@@ -455,6 +457,7 @@ class KernelBenchLoader:
                 "# After implementing MUSA_CPP_SRC / MUSA_CU_SRC, call _stark_get_extension().your_entrypoint(...).",
                 "# MUSA compilation goes through kernelbench.musa_extension.load_inline (mcc); the CUDA-only loader must not be used.",
             ],
+            include_reference_helpers=True,
         )
         return "\n".join(parts).rstrip() + "\n"
 
@@ -505,6 +508,7 @@ class KernelBenchLoader:
                 "# Baseline fallback keeps the official PyTorch forward path.",
                 '# After choosing a library path, call _stark_dispatch_trace("library_composition") once per forward.',
             ],
+            include_reference_helpers=True,
         )
         return "\n".join(parts).rstrip() + "\n"
 
@@ -544,10 +548,23 @@ class KernelBenchLoader:
         parts.append("")
         return parts
 
-    def _append_class_body(self, parts: list[str], info: ProblemInfo, level: int, forward_intro: list[str]) -> None:
+    def _append_class_body(
+        self,
+        parts: list[str],
+        info: ProblemInfo,
+        level: int,
+        forward_intro: list[str],
+        include_reference_helpers: bool = False,
+    ) -> None:
         if info.class_preamble:
             for line in info.class_preamble.splitlines():
                 parts.append(f"    {line}" if line else "")
+        if include_reference_helpers and info.helper_methods:
+            # Frozen helper methods belong to the class body, outside every
+            # IMPROVE region: anchored edits may not delete them.
+            for line in info.helper_methods.splitlines():
+                parts.append(f"    {line}" if line else "")
+            parts.append("")
         parts.extend([
             f"    def {info.init_signature}:",
             "        super().__init__()",
@@ -622,10 +639,34 @@ class KernelBenchLoader:
         for node in class_node.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            segment = ast.get_source_segment(source, node)
+            # padded=True keeps a multi-line statement's first line at its real
+            # column; otherwise the first line loses its indent while continuation
+            # lines keep theirs and dedent() can no longer repair the block.
+            segment = ast.get_source_segment(source, node, padded=True)
             if segment:
                 segments.append(textwrap.dedent(segment))
         return "\n".join(segments).strip("\n")
+
+    @staticmethod
+    def _extract_helper_methods(source: str, class_node: ast.ClassDef) -> str:
+        """Reference ``Model`` methods other than ``__init__``/``forward``.
+
+        A task package's reference class may call a private helper (the SDPA
+        reference's ``_attention_mask``); dropping it would make the scaffold's
+        fallback forward fail at runtime before the model can add its library
+        path.  Helpers stay in the frozen class body, outside every IMPROVE
+        region, so anchored edits cannot delete them.
+        """
+        segments: list[str] = []
+        for node in class_node.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if node.name in {"__init__", "forward"}:
+                continue
+            segment = ast.get_source_segment(source, node, padded=True)
+            if segment:
+                segments.append(textwrap.dedent(segment).rstrip("\n"))
+        return "\n\n".join(segments).strip("\n")
 
     @staticmethod
     def _extract_signature(source: str, node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
@@ -643,7 +684,7 @@ class KernelBenchLoader:
         for statement in node.body:
             if drop_super_init and KernelBenchLoader._is_super_init(statement):
                 continue
-            segment = ast.get_source_segment(source, statement)
+            segment = ast.get_source_segment(source, statement, padded=True)
             if segment:
                 lines.append(textwrap.dedent(segment))
         return "\n".join(lines).strip("\n")
@@ -668,7 +709,12 @@ class KernelBenchLoader:
     def _extract_forward_steps(source: str, forward_node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
         steps = []
         for statement in forward_node.body:
-            segment = ast.get_source_segment(source, statement)
+            # padded=True is required for multi-line statements (if/elif, for,
+            # with): it pads the first line to its real column so dedent() can
+            # strip the common indent.  Without it the first line starts at
+            # column 0 while continuation lines keep theirs, and the scaffold's
+            # fixed +8 space prefix produces an invalid block.
+            segment = ast.get_source_segment(source, statement, padded=True)
             if segment:
                 steps.append(textwrap.dedent(segment).strip("\n"))
         return steps

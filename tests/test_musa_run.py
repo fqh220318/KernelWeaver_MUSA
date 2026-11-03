@@ -174,6 +174,49 @@ class MusaTraceScaffoldTests(unittest.TestCase):
         self.assertNotIn("_stark_dispatch_trace", task.source_code)
         self.assertIn("from kernelbench.musa_extension import load_inline", task.source_code)
 
+    def test_multiline_forward_and_reference_helpers_keep_valid_indentation(self):
+        task_dir = self.root / "task_nested"
+        task_dir.mkdir()
+        (task_dir / "problem.py").write_text(
+            "\n".join(
+                [
+                    "import torch",
+                    "import torch.nn as nn",
+                    "",
+                    "class Model(nn.Module):",
+                    "    def __init__(self):",
+                    "        super().__init__()",
+                    "",
+                    "    def _width(self, x):",
+                    "        return x.shape[1]",
+                    "",
+                    "    def forward(self, x):",
+                    "        if x.dim() == 2:",
+                    "            width = self._width(x)",
+                    "        else:",
+                    "            width = x.shape[-1]",
+                    "        return x[..., :width]",
+                    "",
+                    "def get_inputs():",
+                    "    return [torch.rand(2, 3)]",
+                    "",
+                    "def get_init_inputs():",
+                    "    return []",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        (task_dir / "task.json").write_text(
+            json.dumps({"tier": "B_library", "id": "nested_b", "problem_file": "problem.py"}),
+            encoding="utf-8",
+        )
+        task = MusaTaskLoader().load_task_package(task_dir)
+        source = task.source_code
+        compile(source, str(task_dir / "scaffold.py"), "exec")
+        self.assertIn("def _width(self, x):", source)
+        self.assertIn("            width = self._width(x)", source)
+
     def test_structural_static_audit_proxy_passes(self):
         """Mirror the judge's literal check (stdlib-only on every host)."""
         task = MusaTaskLoader().load_task_package(_write_task(self.root / "task"))
