@@ -53,7 +53,7 @@ from .config import (
     workflow_choices,
 )
 from .core.loader import KernelBenchLoader, MusaTaskLoader
-from .core.workflow import run_stark, run_workflow
+from .core.workflow import _evaluation_to_root_node, _new_stats, _record_failure, run_stark, run_workflow
 from .demo import build_demo_tasks
 from .evaluation import (
     DemoEvaluator,
@@ -80,7 +80,7 @@ from .experiment import (
 )
 from .experiment.resource_cost import summarize_http
 from .io import load_run, save_run
-from .models import StarkConfig
+from .models import RunResult, StarkConfig
 from .providers import (
     GUIDANCE_PROMPT_ROLES,
     ClaudeCompatibleConfig,
@@ -222,6 +222,11 @@ def _add_musa_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--provider", default=None, choices=PROVIDER_CHOICES)
     _add_provider_routing_arguments(parser)
     parser.add_argument("--env-file", default=None)
+    parser.add_argument(
+        "--candidate",
+        default=None,
+        help="Direct no-LLM candidate: evaluate this model_new.py once instead of running the search workflow.",
+    )
     parser.add_argument("--device", default="musa:0", help="MUSA device used by the evaluator (default musa:0).")
     parser.add_argument("--static-check", choices=("on", "off"), default="on")
     parser.add_argument("--correct-trials", type=int, default=None)
@@ -665,22 +670,28 @@ def _run_musa(args: argparse.Namespace) -> int:
     wall_start = time.monotonic()
     started_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
     provider = None
+    direct_candidate = getattr(args, "candidate", None)
     try:
-        provider = _build_provider(args, run_name)
-        result = run_workflow(
-            task,
-            config,
-            provider,
-            KernelBenchPaperEvaluator(),
-            workflow=workflow,
-        )
+        if direct_candidate:
+            candidate_code = Path(str(direct_candidate)).read_text(encoding="utf-8")
+            evaluation = KernelBenchPaperEvaluator().evaluate(task, candidate_code, config)
+            result = _direct_candidate_result(task, config, candidate_code, evaluation)
+        else:
+            provider = _build_provider(args, run_name)
+            result = run_workflow(
+                task,
+                config,
+                provider,
+                KernelBenchPaperEvaluator(),
+                workflow=workflow,
+            )
         tokens = _token_summary(cost_log_path)
         run_meta = _musa_run_meta(
             args,
             provider,
             config,
             task,
-            workflow,
+            result.workflow,
             wall_start,
             started_at,
             tokens,
@@ -711,6 +722,43 @@ def _run_musa(args: argparse.Namespace) -> int:
         else:
             os.environ["STARK_PAPER_EVAL_ISOLATION"] = previous_isolation
         clear_prompt_guidance()
+
+
+def _direct_candidate_result(task, config: StarkConfig, code: str, evaluation) -> RunResult:
+    """Build a one-node RunResult for a hand-supplied candidate (no LLM)."""
+    node = _evaluation_to_root_node(code, evaluation)
+    node.origin = "candidate"
+    stats = _new_stats()
+    _record_failure(stats, evaluation)
+    stats["direct_candidate"] = True
+    return RunResult(
+        task_name=task.name,
+        config=config,
+        best_node_id="root",
+        leaderboard=["root"],
+        nodes={"root": node},
+        selection_history=[],
+        stats=stats,
+        benchmark_family=task.benchmark_family,
+        level=task.level,
+        problem_id=task.problem_id,
+        backend=task.backend,
+        source_origin=task.source_origin,
+        source_root=task.source_root,
+        workflow="direct-candidate",
+        run_profile=config.run_profile,
+        search_profile=config.search_profile,
+        evaluator_profile=config.evaluator_profile,
+        measurement_profile=config.measurement_profile,
+        preset=config.preset,
+        evaluation_profile=config.evaluation_profile,
+        kernelbench_evaluator=config.kernelbench_evaluator,
+        grounded_regions=list(task.grounded_regions),
+        semantic_profile=task.semantic_profile,
+        reference_runtimes=dict(node.reference_runtimes),
+        speedups=dict(node.speedups),
+        primary_reference=node.primary_reference,
+    )
 
 
 def _git_output(repo: str | Path | None, *args: str) -> str | None:
@@ -781,6 +829,8 @@ def _env_first(keys: tuple[str, ...]) -> str:
 
 def _provider_meta(provider) -> dict[str, Any]:
     """Provider/model identities without ever reading a credential."""
+    if provider is None:
+        return {"providers": [], "models": [], "model": None}
     entries: list[dict[str, Any]] = []
     seen: set[int] = set()
     for role in ("plan", "code", "debug", "search"):
@@ -966,6 +1016,7 @@ def _musa_run_meta(
         "search_profile": config.search_profile,
         "memory_profile": _memory_profile(args, config),
         "attempts_budget": int(config.max_attempts),
+        "direct_candidate": bool(getattr(args, "candidate", None)),
         "model": provider_meta["model"],
         "provider": {
             **provider_meta,

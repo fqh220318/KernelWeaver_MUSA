@@ -423,6 +423,47 @@ class RunMusaCliTests(unittest.TestCase):
         meta = json.loads((output / "run.json").read_text(encoding="utf-8"))["run_meta"]
         self.assertEqual(meta["memory_profile"], "longterm")
 
+    def test_direct_candidate_mode_skips_the_llm_and_writes_run_json(self):
+        candidate = self.root / "candidate.py"
+        candidate.write_text(_problem_source("return x * 2.0"), encoding="utf-8")
+        fake_repo = MusaJudgeAdapterTests._fake_repo_for(self.root / "judge_repo_direct")
+        output = self.root / "run_direct"
+        code = main(
+            [
+                "run-musa",
+                "--task-dir",
+                str(self.task_dir),
+                "--output-dir",
+                str(output),
+                "--candidate",
+                str(candidate),
+                "--route-config",
+                "all_mock",
+                "--search-config",
+                "main_memory_off",
+                "--runtime-config",
+                "musa_single",
+                "--max-attempts",
+                "1",
+                "--judge",
+                "run_task",
+                "--judge-repo",
+                str(fake_repo),
+                "--judge-generated-dir",
+                str(self.root / "generated"),
+                "--judge-build-dir",
+                str(self.root / "judge_build_direct"),
+            ]
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads((output / "run.json").read_text(encoding="utf-8"))
+        self.assertEqual(payload["workflow"], "direct-candidate")
+        self.assertEqual(payload["nodes"]["root"]["code"], candidate.read_text(encoding="utf-8"))
+        self.assertEqual((output / "best_code.py").read_text(encoding="utf-8"), candidate.read_text(encoding="utf-8"))
+        self.assertTrue(payload["run_meta"]["direct_candidate"])
+        self.assertEqual(payload["run_meta"]["attempts_budget"], 1)
+        self.assertTrue(payload["judge"]["passed"])
+
     def test_mock_run_with_run_task_judge_attaches_the_payload(self):
         fake_repo = MusaJudgeAdapterTests._fake_repo_for(self.root / "judge_repo")
         output = self.root / "run_judged"
