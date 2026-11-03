@@ -836,7 +836,12 @@ def _musa_eval_task_prompt_suffix(task: TaskSpec, role: str) -> str:
             "baseline fallback with the fused library implementation. Leaving the placeholder or the fallback "
             "untouched produces an empty or misleading trace and fails the judge. If the failure logs mention "
             "b_tier_dispatch_trace_missing, add the real _stark_dispatch_trace('fused_library') call inside "
-            "forward (uncommented, once per invocation) as the first repair."
+            "forward (uncommented, once per invocation) as the first repair. "
+            "MUSA stack fact verified on the device: torch_musa's "
+            "torch.nn.functional.scaled_dot_product_attention only accepts an EXPLICIT scale argument equal to "
+            "1/sqrt(query.size(-1)); always pass scale=1.0/math.sqrt(q.size(-1)) (import math) or the fused "
+            "library path raises RuntimeError at runtime. If a runtime error says 'only allows explicit value of "
+            "`scale` parameter', add that explicit scale argument."
         )
     else:
         anchor_hint = (
