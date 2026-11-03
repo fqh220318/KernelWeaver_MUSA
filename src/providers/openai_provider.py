@@ -834,7 +834,9 @@ def _musa_eval_task_prompt_suffix(task: TaskSpec, role: str) -> str:
             "The scaffold forward contains a PLACEHOLDER comment line; you MUST replace it with a real "
             "_stark_dispatch_trace('<selected_path>') statement at the same indentation, and you MUST replace the "
             "baseline fallback with the fused library implementation. Leaving the placeholder or the fallback "
-            "untouched produces an empty or misleading trace and fails the judge."
+            "untouched produces an empty or misleading trace and fails the judge. If the failure logs mention "
+            "b_tier_dispatch_trace_missing, add the real _stark_dispatch_trace('fused_library') call inside "
+            "forward (uncommented, once per invocation) as the first repair."
         )
     else:
         anchor_hint = (

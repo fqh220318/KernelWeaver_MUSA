@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import multiprocessing
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -39,6 +40,39 @@ def _ensure_kernelbench_on_sys_path(task: TaskSpec | None = None) -> None:
             sys.path.insert(0, candidate_str)
 
 
+_B_TIER_TRACE_CALL = re.compile(
+    r"_stark_dispatch_trace\(\s*['\"](fused_library|library_composition|custom_fallback)['\"]"
+)
+
+
+def _musa_b_tier_trace_error(task: TaskSpec, code: str, backend: str) -> str | None:
+    """Reject B-tier MUSA candidates that never record a real dispatch-trace path.
+
+    The official judge grades B-tier candidates on the dispatch-trace record, but
+    the search-time evaluator used to accept a candidate that compiled and was
+    numerically correct.  The model therefore never saw the missing-trace error
+    and never entered the debug loop.  This static gate makes the contract
+    fail-fast so the debug agent can repair the candidate inside the same run.
+    """
+    if not is_musa_backend(backend):
+        return None
+    tags = {str(tag).lower() for tag in (getattr(task, "tags", []) or [])}
+    if "b_library" not in tags:
+        return None
+    for line in code.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if _B_TIER_TRACE_CALL.search(stripped):
+            return None
+    return (
+        "static_audit_errors: b_tier_dispatch_trace_missing: forward must contain a real "
+        "(not commented) call _stark_dispatch_trace('<path>') with one of fused_library / "
+        "library_composition / custom_fallback; the public B-tier cases here expect fused_library. "
+        "Replace the scaffold PLACEHOLDER comment with that call inside forward."
+    )
+
+
 def _selected_reference_modes(config: StarkConfig) -> list[str]:
     raw_modes = list(getattr(config, "reference_modes", []) or [PRIMARY_REFERENCE])
     filtered = [mode for mode in REFERENCE_MODES if mode in raw_modes]
@@ -70,6 +104,10 @@ class KernelBenchPaperEvaluator(Evaluator):
                 "compile_error",
                 f"KernelBenchPaperEvaluator only supports {supported_kernelbench_backends_text()} backends, got backend={backend}",
             )
+
+        trace_error = _musa_b_tier_trace_error(task, code, backend)
+        if trace_error:
+            return _failure_result("compile", "static_audit_error", trace_error)
 
         torch = _require_torch()
         environment_logs: list[str] = []
