@@ -821,7 +821,16 @@ def _musa_eval_task_prompt_suffix(task: TaskSpec, role: str) -> str:
             "os.environ['KB_DISPATCH_TRACE'] and os.environ['KB_DISPATCH_CASE_ID'] and records case_id, "
             "selected_path and probe_status. selected_path must be fused_library / library_composition / "
             "custom_fallback, matching the path actually taken. Keep the helper definition intact; a missing "
-            "trace field or a selected_path that differs from the case's expected path fails the judge."
+            "trace field or a selected_path that differs from the case's expected path fails the judge. "
+            "You MUST actually call _stark_dispatch_trace('<selected_path>') inside forward exactly once "
+            "per forward invocation; defining the helper, calling it only from __init__, or leaving the "
+            "call commented out leaves the trace empty and fails the judge. Path decision rule: if forward "
+            "runs exactly one fused library primitive (for example torch.nn.functional.scaled_dot_product_attention, "
+            "or one fused muDNN/muBLAS-backed torch call via torch_musa), implement it that way and record "
+            "selected_path='fused_library'; record 'library_composition' only when you genuinely chain multiple "
+            "separate library ops; record 'custom_fallback' only when you launch your own __global__ kernel. "
+            "The public case manifests for these B-tier tasks declare expected_path=fused_library, so use one "
+            "fused library primitive and record fused_library unless the task package explicitly says otherwise."
         )
     else:
         anchor_hint = (
