@@ -10,7 +10,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import fcntl
+try:  # POSIX-only advisory lock; Windows development hosts cannot import fcntl.
+    import fcntl
+except ImportError:  # pragma: no cover - exercised on Windows only
+    fcntl = None
 import json
 import os
 from pathlib import Path
@@ -50,10 +53,12 @@ def normalize_usage(payload: dict, *, protocol: str = "openai") -> dict:
 def _append(path: Path, event: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_EX)
         handle.write(json.dumps(event, ensure_ascii=False) + "\n")
         handle.flush()
-        fcntl.flock(handle, fcntl.LOCK_UN)
+        if fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 @contextmanager

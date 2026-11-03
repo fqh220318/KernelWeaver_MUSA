@@ -1,0 +1,28 @@
+Performance guidance for this pilot run (information only: the judge, the task
+contract and the scoring protocol are unchanged).
+The evaluator times forward() with the frozen protocol (device events, warmup 3,
+100 measured cold-cache trials, mean), so steady-state per-call overhead counts
+directly against the speedup score. Prefer one calibrated library call per
+forward over speculative probing.
+
+1. Resolve the library call signature ONCE - at module import, in __init__, or in
+   a cached first-call probe - and store the decision (module-level dict keyed by
+   (dtype, shape-class) or an attribute set on the model). Never place a
+   raise-and-retry probe inside the measured forward path: a rejected fused call
+   costs milliseconds, a cached decision costs nothing.
+2. On the steady-state path make exactly ONE fused library call. When the
+   requested scale already equals 1/sqrt(D), pass no scale= kwarg at all (the
+   implicit scale is then exactly right). torch_musa rejects scale= unless it is
+   bit-equal to 1/sqrt(query.size(-1)); do not rely on floating-point equality -
+   probe acceptance once and cache the boolean.
+3. Avoid dtype upcast/downcast of q/k/v in the hot path. If a multiplicative
+   factor is unavoidable, precompute it once per dtype and reuse it; no per-call
+   allocations.
+4. Build attention masks only when the case needs one (windows, causal with
+   S_q != S_kv, irregular lengths). Cache masks per shape instead of rebuilding
+   them on every forward.
+5. Keep the normative dispatch trace append once per forward - it is cheap
+   (microseconds). selected_path must still equal the path actually taken.
+6. Any fast path must preserve the task semantics: BHSD layout, top-left causal,
+   window bounds, fp32 score accumulation, zero output for fully masked rows,
+   and the case's expected dispatch path.

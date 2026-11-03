@@ -211,3 +211,36 @@ def source_root_candidates(task: Any = None) -> list[Path]:
         root = Path(str(source_root))
         candidates.extend([root / "src", root])
     return candidates
+
+
+def probe_evaluation_environment(eval_repo: str | Path | None) -> dict[str, Any]:
+    """Load the evaluation repo's own environment fingerprint, defensively.
+
+    The MUSA repo ships ``musa_operator_eval/evaluator/collect_environment.py``
+    which names the snapshot/device the run actually executed on.  It is loaded
+    by path (no package import) and a failure is recorded as unavailable, never
+    raised: provenance must not fail an otherwise valid run.
+    """
+    if not eval_repo:
+        return {"status": "unavailable", "reason": "no evaluation repo configured"}
+    module_path = Path(eval_repo).expanduser() / "musa_operator_eval" / "evaluator" / "collect_environment.py"
+    if not module_path.is_file():
+        return {"status": "unavailable", "reason": f"{module_path} is missing"}
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("_kernelweaver_musa_environment", module_path)
+        if spec is None or spec.loader is None:
+            return {"status": "unavailable", "reason": "could not load collect_environment.py"}
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        identity = module.environment_fingerprint()
+    except Exception as exc:  # noqa: BLE001 - provenance must not fail the run
+        return {"status": "unavailable", "reason": f"{type(exc).__name__}: {exc}"}
+    return {
+        "status": "ok",
+        "snapshot_id": identity.get("snapshot_id"),
+        "device_instance_id": identity.get("device_instance_id"),
+        "hardware": identity.get("hardware"),
+        "software": identity.get("software"),
+    }

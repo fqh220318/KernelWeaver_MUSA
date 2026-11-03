@@ -20,6 +20,7 @@ from ..experiment.resource_cost import http_attempt, normalize_usage
 from ..semantics import semantic_profile_to_prompt_dict
 from ..utils import extract_anchor_names
 from .base_provider import AgentProvider
+from .prompt_guidance import guidance_suffix
 
 
 @dataclass(slots=True)
@@ -735,6 +736,13 @@ def _strip_code_fences(text: str) -> str:
 
 
 def _task_prompt_suffix(task: TaskSpec, role: str) -> str:
+    """Role-specific task contract plus the active versioned guidance block."""
+    return _base_task_prompt_suffix(task, role) + guidance_suffix(role)
+
+
+def _base_task_prompt_suffix(task: TaskSpec, role: str) -> str:
+    if task.benchmark_family in {"musa_eval", "musa"}:
+        return _musa_eval_task_prompt_suffix(task, role)
     if task.benchmark_family == "kernelbench":
         backend_hint = _kernelbench_backend_hint(task, role)
         base = "\nThis task comes from the real KernelBench benchmark and is evaluated on CUDA. "
@@ -784,6 +792,81 @@ def _task_prompt_suffix(task: TaskSpec, role: str) -> str:
         "The output must be executable Python source using torch and triton, preserve the task entrypoint signature, "
         "preserve all existing anchor markers, and must not include markdown fences or explanations."
     )
+
+
+def _musa_eval_task_prompt_suffix(task: TaskSpec, role: str) -> str:
+    """Contract text for a MUSA operator-evaluation task package.
+
+    The package is scored by the evaluation repo's ``run_task.py`` judge: the
+    submission is one ``model_new.py`` module defining ``ModelNew``, and the
+    construction order in ``__init__`` must match ``problem.py:Model`` so the
+    seeded weights are identical.  Device code compiles through the scaffold's
+    neutral ``kernelbench.musa_extension.load_inline`` path (mcc); torch's
+    CUDA-only ``torch.utils.cpp_extension.load_inline`` does not work on
+    torch_musa.
+    """
+    anchors = extract_anchor_names(task.source_code)
+    tags = {str(tag).lower() for tag in task.tags}
+    tier = "B_library" if "b_library" in tags else "A_kernel"
+    if tier == "B_library":
+        anchor_hint = "helpers/musa_library/init_body/forward_stmt_* anchors"
+        contract = (
+            " B-tier contract (normative; enforced by the static audit and the runtime dispatch-trace check): "
+            "the submission MUST import torch_musa; direct mudnn imports, torch.ops.mudnn and ctypes-loaded "
+            "backend libraries are rejected. The import whitelist is stdlib plumbing + numpy + torch + torch_musa, "
+            "so do not add other third-party imports. Every forward call MUST append one JSON dispatch-trace "
+            "record through the scaffold helper _stark_dispatch_trace(selected_path): it reads "
+            "os.environ['KB_DISPATCH_TRACE'] and os.environ['KB_DISPATCH_CASE_ID'] and records case_id, "
+            "selected_path and probe_status. selected_path must be fused_library / library_composition / "
+            "custom_fallback, matching the path actually taken. Keep the helper definition intact; a missing "
+            "trace field or a selected_path that differs from the case's expected path fails the judge."
+        )
+    else:
+        anchor_hint = (
+            "helpers/musa_cpp/musa_cu/init_body/forward_stmt_* anchors"
+            if "musa_cpp" in anchors or "musa_cu" in anchors
+            else "helpers/init_body/forward_stmt_* anchors"
+        )
+        contract = (
+            " A-tier contract: the module must contain at least one __global__ MUSA kernel inside the "
+            "musa_cu region and forward must call the compiled entrypoint (through the scaffold's "
+            "_stark_get_extension helper). Using nn.Linear / torch matmul / library calls as the core "
+            "compute fails the static audit (Missing __global__ kernel definition). Keep at least one "
+            "m.def(\"name\", ...) export in the musa_cpp region and never import "
+            "torch.utils.cpp_extension.load_inline."
+        )
+    base = (
+        "\nThis task is a MUSA operator-evaluation package scored by the official run_task.py judge on a "
+        "Moore Threads device. The submission is a single model_new.py module defining ModelNew. Respect the "
+        "task's tensor_contract (dtype/layout/dynamic axes), tolerance profiles and prohibited libraries; do "
+        "not import or read private/hidden assets or change the frozen public interface."
+    )
+    if role == "plan":
+        return (
+            base
+            + contract
+            + f" Select the most relevant edit target from the provided structural anchors ({anchor_hint}). "
+            + "Return the requested planning JSON only; do not include markdown fences or prose."
+        )
+    if role in {"code", "debug"}:
+        return (
+            base
+            + contract
+            + " Restrict edits to the requested anchored regions, keep the scaffold outside those regions "
+            + "unchanged, preserve ModelNew and the evaluator contract, and never emit a full-module rewrite. "
+            + "Debug routing: static-audit failures mean the core path still uses library/host computation; "
+            + "build failures usually mean a missing m.def export, a wrong musa include, or a launch mismatch; "
+            + "correctness failures usually mean boundary handling for non-aligned M/N/K or missing fp32 "
+            + "accumulation. Return the requested region-patch JSON only; do not include markdown fences or prose."
+        )
+    if role == "search":
+        return (
+            base
+            + contract
+            + " Generate a complete candidate module directly. Return the requested JSON object only; its "
+            + "code field must contain executable Python source without markdown fences or prose."
+        )
+    return base + contract + " Return executable Python code only; do not include markdown fences or prose."
 
 
 def _kernelbench_anchor_hint(task: TaskSpec) -> str:

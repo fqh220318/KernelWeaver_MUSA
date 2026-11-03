@@ -62,12 +62,22 @@ def _infer_node_status(node_payload: dict) -> str:
     return "correct"
 
 
-def save_run(run: RunResult, output_dir: str | Path) -> Path:
-    """Persist one run to `run.json` and write the current best code beside it."""
+def save_run(
+    run: RunResult,
+    output_dir: str | Path,
+    run_meta: dict | None = None,
+) -> Path:
+    """Persist one run to `run.json` and write the current best code beside it.
+
+    ``run_meta`` carries MUSA run provenance (framework/commit/device/memory
+    profile/tokens/cost/guidance/judge).  It is additive: older consumers ignore
+    the key, and older runs load with no ``run_meta``.
+    """
     target_dir = Path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     payload = {
         "task_name": run.task_name,
+        **({"run_meta": run_meta} if run_meta is not None else {}),
         "config": asdict(run.config),
         "best_node_id": run.best_node_id,
         "leaderboard": list(run.leaderboard),

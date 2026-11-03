@@ -259,6 +259,12 @@ class StarkConfig:
     # Draft pages are never retrieved by default.  An experiment may opt in
     # specific draft IDs without promoting them for every Wiki-enabled run.
     domain_wiki_experimental_page_ids: list[str] = field(default_factory=list)
+    # Versioned prompt guidance (default OFF).  The profile name, exact byte
+    # hash and character count are recorded with the run so a guided run stays
+    # reproducible and auditable.
+    prompt_guidance_profile: str | None = None
+    prompt_guidance_sha256: str | None = None
+    prompt_guidance_chars: int | None = None
     # Appended for positional compatibility. None preserves the old selector.
     search_policy_path: str | None = None
 

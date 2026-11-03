@@ -3,8 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
+import hashlib
 import json
 import os
+import platform
+import socket
+import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -25,11 +32,13 @@ from .config import (
     measurement_profile_choices,
     path_setting,
     profile_path,
+    prompt_guidance_choices,
     provider_choices,
     provider_defaults,
     resolve_agent_provider_profile,
     resolve_evaluator_profile,
     resolve_measurement_profile,
+    resolve_prompt_guidance,
     resolve_run_profile,
     resolve_runtime_profile,
     resolve_search_profile,
@@ -43,16 +52,20 @@ from .config import (
     validate_backend,
     workflow_choices,
 )
-from .core.loader import KernelBenchLoader
+from .core.loader import KernelBenchLoader, MusaTaskLoader
 from .core.workflow import run_stark, run_workflow
 from .demo import build_demo_tasks
 from .evaluation import (
     DemoEvaluator,
     KernelBenchPaperEvaluator,
+    MusaJudgeConfig,
     TritonEvaluator,
+    attach_judge_to_run,
     load_validation,
+    run_musa_judge,
     verify_kernelbench_run,
 )
+from .evaluation import musa_runtime
 from .experiment import (
     aggregate_batch_rows,
     batch_output_dir_name,
@@ -65,9 +78,22 @@ from .experiment import (
     build_paper_summary_report,
     write_paper_summary_report,
 )
+from .experiment.resource_cost import summarize_http
 from .io import load_run, save_run
 from .models import StarkConfig
-from .providers import ClaudeCompatibleConfig, ClaudeCompatibleProvider, LocalCudaLLMConfig, LocalCudaLLMProvider, MockProvider, OpenAICompatibleProvider, RoleRoutedProvider
+from .providers import (
+    GUIDANCE_PROMPT_ROLES,
+    ClaudeCompatibleConfig,
+    ClaudeCompatibleProvider,
+    LocalCudaLLMConfig,
+    LocalCudaLLMProvider,
+    MockProvider,
+    OpenAICompatibleProvider,
+    RoleRoutedProvider,
+    clear_prompt_guidance,
+    prompt_guidance_state,
+    set_prompt_guidance,
+)
 from .triton_tasks import build_triton_tasks
 from .utils import shorten_runtime
 
@@ -85,6 +111,7 @@ ROUTE_CHOICES = agent_provider_profile_choices()
 TASK_CHOICES = task_profile_choices()
 RUNTIME_CHOICES = runtime_profile_choices()
 ROLE_PROVIDER_CHOICES = ["inherit", *PROVIDER_CHOICES]
+MUSA_JUDGE_CHOICES = ("builtin", "run_task")
 
 
 def _demo_task_map() -> dict[str, Any]:
@@ -107,6 +134,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     run_kernelbench = subparsers.add_parser("run-kernelbench", help="Run one KernelBench task.")
     _add_kernelbench_run_arguments(run_kernelbench)
+
+    run_musa = subparsers.add_parser("run-musa", help="Run one MUSA operator task package.")
+    _add_musa_run_arguments(run_musa)
 
     run_kernelbench_batch = subparsers.add_parser("run-kernelbench-batch", help="Run a task manifest.")
     run_kernelbench_batch.add_argument("--manifest", default=None, help="Path to a YAML or JSON manifest file.")
@@ -167,6 +197,68 @@ def _add_kernelbench_run_arguments(parser: argparse.ArgumentParser, include_prob
     parser.add_argument("--provider", default=None, choices=PROVIDER_CHOICES)
     _add_provider_routing_arguments(parser)
     parser.add_argument("--env-file", default=None)
+    parser.add_argument("--verbose", action="store_true")
+
+
+def _add_musa_run_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--task-dir",
+        "--task-package",
+        dest="task_dir",
+        required=True,
+        help="MUSA operator task package directory (task.json + problem.py).",
+    )
+    parser.add_argument("--experiment", "--run-profile", dest="run_profile", default="quick", choices=EXPERIMENT_CHOICES)
+    parser.add_argument("--workflow", default=None, choices=WORKFLOW_CHOICES)
+    parser.add_argument("--runtime-config", default="musa_single", choices=RUNTIME_CHOICES)
+    parser.add_argument("--kernelbench-root", default=None)
+    parser.add_argument("--search-config", "--search-profile", dest="search_profile", default=None, choices=SEARCH_CHOICES)
+    parser.add_argument("--evaluator-config", "--evaluator-profile", dest="evaluator_profile", default=None, choices=EVALUATOR_CHOICES)
+    parser.add_argument("--measurement-config", "--measurement-profile", dest="measurement_profile", default=None, choices=MEASUREMENT_CHOICES)
+    parser.add_argument("--route-config", "--agent-provider-profile", dest="agent_provider_profile", default=None, choices=ROUTE_CHOICES)
+    parser.add_argument("--max-attempts", type=int, default=None)
+    parser.add_argument("--epsilon", type=float, default=None)
+    parser.add_argument("--output-dir", type=str, required=True)
+    parser.add_argument("--provider", default=None, choices=PROVIDER_CHOICES)
+    _add_provider_routing_arguments(parser)
+    parser.add_argument("--env-file", default=None)
+    parser.add_argument("--device", default="musa:0", help="MUSA device used by the evaluator (default musa:0).")
+    parser.add_argument("--static-check", choices=("on", "off"), default="on")
+    parser.add_argument("--correct-trials", type=int, default=None)
+    parser.add_argument("--perf-trials", type=int, default=None)
+    parser.add_argument("--timing-method", default=None)
+    parser.add_argument(
+        "--guidance",
+        default=None,
+        choices=prompt_guidance_choices(),
+        help="Versioned prompt-guidance profile under configs/guidance (default OFF).",
+    )
+    parser.add_argument(
+        "--memory-profile",
+        default=None,
+        help="Recorded memory arm label; derived from the search profile when omitted.",
+    )
+    parser.add_argument(
+        "--no-isolation",
+        action="store_true",
+        help="Run the evaluator in-process instead of a spawned worker (smoke runs only).",
+    )
+    parser.add_argument(
+        "--judge",
+        default="builtin",
+        choices=MUSA_JUDGE_CHOICES,
+        help="builtin = KernelBenchPaperEvaluator; run_task = re-score best_code.py with the MUSA judge.",
+    )
+    parser.add_argument("--judge-repo", default=None, help="MUSA evaluation checkout (defaults to KERNELWEAVER_KERNELBENCH_ROOT).")
+    parser.add_argument("--judge-python", default=None, help="Python executable used for the judge subprocess.")
+    parser.add_argument("--judge-runner", default=None, help="Explicit run_task.py path.")
+    parser.add_argument("--judge-generated-dir", default=None)
+    parser.add_argument("--judge-build-dir", default=None)
+    parser.add_argument("--judge-precision", default=None, choices=("fp16", "bf16", "fp32"))
+    parser.add_argument("--judge-static-only", action="store_true")
+    parser.add_argument("--judge-timeout", type=int, default=1800)
+    parser.add_argument("--price-input", type=float, default=None, help="CNY per 1M prompt tokens (ledger estimate).")
+    parser.add_argument("--price-output", type=float, default=None, help="CNY per 1M completion tokens (ledger estimate).")
     parser.add_argument("--verbose", action="store_true")
 
 
@@ -372,8 +464,9 @@ def _close_provider(provider) -> None:
 
 def _build_config(args: argparse.Namespace, run_name: str) -> StarkConfig:
     search_name = _resolve_search_name(args, run_name)
-    evaluator_name = _resolve_evaluator_name(args, run_name) if getattr(args, "command", "") in {"run-kernelbench", "run-kernelbench-batch"} else "quick"
-    measurement_name = _resolve_measurement_name(args, run_name) if getattr(args, "command", "") in {"run-kernelbench", "run-kernelbench-batch"} else "quick"
+    eval_commands = {"run-kernelbench", "run-kernelbench-batch", "run-musa"}
+    evaluator_name = _resolve_evaluator_name(args, run_name) if getattr(args, "command", "") in eval_commands else "quick"
+    measurement_name = _resolve_measurement_name(args, run_name) if getattr(args, "command", "") in eval_commands else "quick"
     route = _resolve_provider_routing(args, run_name)
     search_settings = search_profile(search_name)
     evaluator_settings = evaluator_profile(evaluator_name)
@@ -515,6 +608,448 @@ def _run_kernelbench(args: argparse.Namespace) -> int:
         return _save_and_print(result, args.output_dir)
     finally:
         _close_provider(provider)
+
+
+def _run_musa(args: argparse.Namespace) -> int:
+    """Run one MUSA operator task package through the STARK search workflow.
+
+    This is the MUSA counterpart of ``run-kernelbench``.  It keeps the same
+    provider/route/search/memory machinery, evaluates with the
+    ``KernelBenchPaperEvaluator`` (or re-scores the final candidate with the
+    official ``run_task.py`` judge when ``--judge run_task`` is set), and writes
+    a KernelBench-shaped ``run.json`` plus the MUSA provenance block.
+    """
+    run_name = _resolve_run_name(args)
+    config = _build_config(args, run_name)
+    config.device = str(getattr(args, "device", None) or config.device or "musa:0")
+    config.kernelbench_static_check = str(getattr(args, "static_check", "on")) == "on"
+    if getattr(args, "correct_trials", None) is not None:
+        config.num_correct_trials = int(args.correct_trials)
+    if getattr(args, "perf_trials", None) is not None:
+        config.num_perf_trials = int(args.perf_trials)
+    if getattr(args, "timing_method", None):
+        config.timing_method = str(args.timing_method)
+
+    guidance = resolve_prompt_guidance(getattr(args, "guidance", None), run_name)
+    if guidance is None:
+        clear_prompt_guidance()
+        config.prompt_guidance_profile = None
+        config.prompt_guidance_sha256 = None
+        config.prompt_guidance_chars = None
+    else:
+        set_prompt_guidance(guidance["text"], guidance["profile"])
+        config.prompt_guidance_profile = str(guidance["profile"])
+        config.prompt_guidance_sha256 = str(guidance["sha256"])
+        config.prompt_guidance_chars = int(guidance["chars"])
+
+    previous_isolation = os.environ.get("STARK_PAPER_EVAL_ISOLATION")
+    if getattr(args, "no_isolation", False):
+        os.environ["STARK_PAPER_EVAL_ISOLATION"] = "0"
+
+    task = MusaTaskLoader().load_task_package(
+        args.task_dir,
+        backend="musa",
+        semantics_enabled=config.semantics_enabled,
+        semantics_mode=config.semantics_mode,
+        semantics_max_anchor_hints=config.semantics_max_anchor_hints,
+    )
+    workflow = _resolve_workflow(args, run_name)
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cost_log_path = output_dir / "cost_http.jsonl"
+    cost_env_keys = ("PYRAMID_COST_LOG", "PYRAMID_COST_TASK", "PYRAMID_COST_METHOD")
+    previous_cost_env = {key: os.environ.get(key) for key in cost_env_keys}
+    os.environ["PYRAMID_COST_LOG"] = str(cost_log_path)
+    os.environ["PYRAMID_COST_TASK"] = task.name
+    os.environ["PYRAMID_COST_METHOD"] = "run-musa"
+    wall_start = time.monotonic()
+    started_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+    provider = None
+    try:
+        provider = _build_provider(args, run_name)
+        result = run_workflow(
+            task,
+            config,
+            provider,
+            KernelBenchPaperEvaluator(),
+            workflow=workflow,
+        )
+        tokens = _token_summary(cost_log_path)
+        run_meta = _musa_run_meta(
+            args,
+            provider,
+            config,
+            task,
+            workflow,
+            wall_start,
+            started_at,
+            tokens,
+            cost_log_path,
+        )
+        run_path = save_run(result, args.output_dir, run_meta=run_meta)
+        judge_payload = None
+        if str(getattr(args, "judge", "builtin")) == "run_task":
+            judge_config = _build_judge_config(args)
+            judge_payload = run_musa_judge(
+                judge_config,
+                output_dir / "best_code.py",
+                output_dir / "judge",
+            )
+            attach_judge_to_run(run_path, judge_payload)
+        _print_musa_run(result, run_path, run_meta, judge_payload)
+        return 0
+    finally:
+        if provider is not None:
+            _close_provider(provider)
+        for key, value in previous_cost_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        if previous_isolation is None:
+            os.environ.pop("STARK_PAPER_EVAL_ISOLATION", None)
+        else:
+            os.environ["STARK_PAPER_EVAL_ISOLATION"] = previous_isolation
+        clear_prompt_guidance()
+
+
+def _git_output(repo: str | Path | None, *args: str) -> str | None:
+    if not repo:
+        return None
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout.strip()
+
+
+def _git_commit(repo: str | Path | None) -> str | None:
+    """HEAD of an actual repository root, or ``None`` for a bare path.
+
+    ``git -C <subdir>`` would discover an enclosing repo and report its commit
+    even when the requested path is not a checkout (e.g. the placeholder
+    ``KernelBench/`` directory).  Requiring the toplevel to equal the requested
+    path keeps ``judge_commit`` identifiable.
+    """
+    if not repo:
+        return None
+    root = Path(repo).expanduser()
+    if not root.is_dir():
+        return None
+    resolved = root.resolve()
+    toplevel = _git_output(resolved, "rev-parse", "--show-toplevel")
+    if not toplevel or Path(toplevel).resolve() != resolved:
+        return None
+    return _git_output(resolved, "rev-parse", "HEAD")
+
+
+def _git_dirty(repo: str | Path | None) -> bool | None:
+    if not repo:
+        return None
+    root = Path(repo).expanduser()
+    if not root.is_dir():
+        return None
+    resolved = root.resolve()
+    toplevel = _git_output(resolved, "rev-parse", "--show-toplevel")
+    if not toplevel or Path(toplevel).resolve() != resolved:
+        return None
+    status = _git_output(resolved, "status", "--porcelain")
+    return None if status is None else bool(status)
+
+
+def _framework_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+def _env_first(keys: tuple[str, ...]) -> str:
+    for key in keys:
+        value = os.environ.get(key)
+        if value:
+            return str(value)
+    return "unknown"
+
+
+def _provider_meta(provider) -> dict[str, Any]:
+    """Provider/model identities without ever reading a credential."""
+    entries: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for role in ("plan", "code", "debug", "search"):
+        child = getattr(provider, f"{role}_provider", provider)
+        if child is None or id(child) in seen:
+            continue
+        seen.add(id(child))
+        child_config = getattr(child, "config", None)
+        entries.append(
+            {
+                "role": role,
+                "profile": getattr(child, "name", None),
+                "model": getattr(child_config, "model", None),
+            }
+        )
+    models = sorted({str(entry["model"]) for entry in entries if entry.get("model")})
+    return {
+        "providers": entries,
+        "models": models,
+        "model": ", ".join(models) if models else None,
+    }
+
+
+def _read_cost_events(path: Path) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    if not path.is_file():
+        return events
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return events
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict):
+            events.append(payload)
+    return events
+
+
+def _token_summary(cost_log_path: Path) -> dict[str, Any]:
+    """Token/call totals from this run's opt-in HTTP cost log.
+
+    Missing usage stays missing (``missing_usage_requests``), never zero: a
+    provider that omits usage must not look free in the ledger.
+    """
+    events = _read_cost_events(cost_log_path)
+    summary: dict[str, Any] = {
+        "source": "http_cost_log",
+        "events": len(events),
+        "requests": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "missing_usage_requests": 0,
+        "http_seconds": 0.0,
+    }
+    if not events:
+        return summary
+    try:
+        totals = summarize_http(events)
+    except ValueError as exc:
+        summary["error"] = f"cost_log_unparsable: {exc}"
+        return summary
+    input_tokens = totals.get("input_tokens")
+    output_tokens = totals.get("output_tokens")
+    total_tokens = totals.get("total_tokens")
+    summary.update(
+        {
+            "requests": int(totals.get("llm_requests_total") or 0),
+            "prompt_tokens": int(input_tokens or 0),
+            "completion_tokens": int(output_tokens or 0),
+            "total_tokens": int(total_tokens or 0),
+            "missing_usage_requests": int(totals.get("input_tokens_missing_requests") or 0)
+            + int(totals.get("output_tokens_missing_requests") or 0),
+            "http_seconds": round(float(totals.get("http_seconds_completed_requests") or 0.0), 3),
+            "logged_total_tokens": total_tokens,
+        }
+    )
+    return summary
+
+
+def _price_setting(args: argparse.Namespace, attr: str, env_key: str) -> float | None:
+    explicit = getattr(args, attr, None)
+    if explicit is not None:
+        return float(explicit)
+    raw = os.environ.get(env_key)
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        return float(str(raw).strip())
+    except ValueError:
+        return None
+
+
+def _estimate_cost_cny(tokens: dict[str, Any], price_input: float | None, price_output: float | None) -> float | None:
+    if price_input is None or price_output is None:
+        # A run with no metered request costs nothing; a metered run without
+        # prices stays unknown rather than silently zero.
+        if int(tokens.get("requests") or 0) == 0 and int(tokens.get("total_tokens") or 0) == 0:
+            return 0.0
+        return None
+    return round(
+        int(tokens.get("prompt_tokens") or 0) / 1_000_000 * float(price_input)
+        + int(tokens.get("completion_tokens") or 0) / 1_000_000 * float(price_output),
+        6,
+    )
+
+
+_MEMORY_PROFILE_BY_SEARCH = {
+    "main_memory_off": "off",
+    "main_memory_on": "short",
+    "main_memory_longterm": "longterm",
+    "main_memory_public_control": "short_public_control",
+    "main_memory_public_wiki_sm86": "short_public_wiki_sm86",
+    "memory_wiki_sm86": "short_longterm_wiki_sm86",
+}
+
+
+def _memory_profile(args: argparse.Namespace, config: StarkConfig) -> str:
+    explicit = getattr(args, "memory_profile", None)
+    if explicit:
+        return str(explicit)
+    search_name = str(config.search_profile or "")
+    if search_name in _MEMORY_PROFILE_BY_SEARCH:
+        return _MEMORY_PROFILE_BY_SEARCH[search_name]
+    return f"custom:{search_name}" if search_name else "unknown"
+
+
+def _musa_run_meta(
+    args: argparse.Namespace,
+    provider,
+    config: StarkConfig,
+    task,
+    workflow: str,
+    wall_start: float,
+    started_at: str,
+    tokens: dict[str, Any],
+    cost_log_path: Path,
+) -> dict[str, Any]:
+    """MUSA run provenance required by the W3 preregistration."""
+    run_name = config.run_profile or _resolve_run_name(args)
+    kernelbench_root = _resolve_kernelbench_root(args, run_name)
+    eval_repo_path = Path(str(kernelbench_root)).expanduser()
+    eval_repo_commit = _git_commit(eval_repo_path)
+    provider_meta = _provider_meta(provider)
+    price_input = _price_setting(args, "price_input", "KERNELWEAVER_PRICE_INPUT_CNY_PER_MTOK")
+    price_output = _price_setting(args, "price_output", "KERNELWEAVER_PRICE_OUTPUT_CNY_PER_MTOK")
+    guidance_state = prompt_guidance_state()
+    tier = next((tag for tag in task.tags if tag in {"a_kernel", "b_library"}), "unknown")
+    environment_probe = musa_runtime.probe_evaluation_environment(eval_repo_path)
+    snapshot_id = str(
+        environment_probe.get("snapshot_id")
+        or _env_first(("KERNELWEAVER_MUSA_SNAPSHOT_ID", "KW_MUSA_SNAPSHOT_ID", "MUSA_SNAPSHOT_ID"))
+    )
+    device_instance_id = str(
+        environment_probe.get("device_instance_id")
+        or _env_first(
+            ("KERNELWEAVER_MUSA_DEVICE_INSTANCE_ID", "KW_MUSA_DEVICE_INSTANCE_ID", "MUSA_DEVICE_INSTANCE_ID")
+        )
+    )
+    return {
+        "started_at": started_at,
+        "wall_clock_seconds": round(time.monotonic() - wall_start, 3),
+        "hostname": socket.gethostname(),
+        "platform": platform.platform(),
+        "python": sys.version.split()[0],
+        "framework": "kernelweaver",
+        "framework_commit": _git_commit(_framework_root()),
+        "framework_dirty": _git_dirty(_framework_root()),
+        "backend": task.backend,
+        "device": config.device or "musa:0",
+        "snapshot_id": snapshot_id,
+        "device_instance_id": device_instance_id,
+        "task_id": task.name,
+        "task_package": str(Path(args.task_dir).expanduser().resolve()),
+        "task_tier": tier,
+        "workflow": workflow,
+        "run_profile": run_name,
+        "search_profile": config.search_profile,
+        "memory_profile": _memory_profile(args, config),
+        "attempts_budget": int(config.max_attempts),
+        "model": provider_meta["model"],
+        "provider": {
+            **provider_meta,
+            "provider_name": _resolve_provider_name(args, run_name),
+            "agent_provider_profile": _resolve_route_name(args, run_name),
+        },
+        "guidance_profile": config.prompt_guidance_profile,
+        "guidance_sha256": config.prompt_guidance_sha256,
+        "guidance_chars": config.prompt_guidance_chars,
+        "guidance_active_chars": int(guidance_state.get("chars") or 0),
+        "judge_commit": eval_repo_commit,
+        "judge": {
+            "kind": "builtin",
+            "runner": "KernelBenchPaperEvaluator",
+            "eval_repo": str(eval_repo_path),
+            "eval_repo_commit": eval_repo_commit,
+        },
+        "eval_repo": str(eval_repo_path),
+        "tokens": tokens,
+        "cost_cny": _estimate_cost_cny(tokens, price_input, price_output),
+        "price_input_cny_per_mtok": price_input,
+        "price_output_cny_per_mtok": price_output,
+        "cost_log": str(cost_log_path),
+        "environment": {
+            "status": environment_probe.get("status"),
+            "snapshot_id": snapshot_id,
+            "device_instance_id": device_instance_id,
+            "hardware": environment_probe.get("hardware"),
+            "software": environment_probe.get("software"),
+            "hostname": socket.gethostname(),
+            "python": sys.version.split()[0],
+            "platform": platform.platform(),
+            "kernelbench_root": str(eval_repo_path),
+        },
+        "key_fingerprints": "not_recorded",
+    }
+
+
+def _build_judge_config(args: argparse.Namespace) -> MusaJudgeConfig:
+    repo = getattr(args, "judge_repo", None) or os.environ.get("KERNELWEAVER_KERNELBENCH_ROOT")
+    if not repo:
+        raise SystemExit(
+            "--judge run_task requires --judge-repo (or KERNELWEAVER_KERNELBENCH_ROOT) pointing at the MUSA evaluation repo."
+        )
+    return MusaJudgeConfig(
+        eval_repo=repo,
+        task_dir=args.task_dir,
+        python_exe=str(getattr(args, "judge_python", None) or sys.executable),
+        runner=getattr(args, "judge_runner", None),
+        generated_dir=getattr(args, "judge_generated_dir", None),
+        build_dir=getattr(args, "judge_build_dir", None),
+        precision=getattr(args, "judge_precision", None),
+        static_only=bool(getattr(args, "judge_static_only", False)),
+        timeout_seconds=int(getattr(args, "judge_timeout", 1800)),
+    )
+
+
+def _print_musa_run(result, run_path: Path, run_meta: dict[str, Any], judge_payload: dict[str, Any] | None) -> None:
+    best = result.nodes[result.best_node_id]
+    tokens = run_meta.get("tokens") or {}
+    print(f"saved={run_path}")
+    print(f"workflow={result.workflow} task={result.task_name} best_node={result.best_node_id} status={best.status}")
+    print(
+        f"run_profile={result.run_profile} search={result.search_profile} "
+        f"evaluator={result.evaluator_profile} measurement={result.measurement_profile} "
+        f"memory_profile={run_meta.get('memory_profile')}"
+    )
+    print(
+        f"guidance=profile:{run_meta.get('guidance_profile')} sha256:{run_meta.get('guidance_sha256')} "
+        f"chars:{run_meta.get('guidance_chars')} active_chars:{run_meta.get('guidance_active_chars')}"
+    )
+    print(
+        f"best_runtime={shorten_runtime(best.runtime)} reference_runtime={shorten_runtime(best.reference_runtime)} "
+        f"speedup={format_speedup(best.speedup)}"
+    )
+    print(
+        f"tokens requests={tokens.get('requests')} prompt={tokens.get('prompt_tokens')} "
+        f"completion={tokens.get('completion_tokens')} cost_cny={run_meta.get('cost_cny')}"
+    )
+    if judge_payload is not None:
+        print(
+            f"judge=run_task passed={judge_payload.get('passed')} rc={judge_payload.get('returncode')} "
+            f"report={judge_payload.get('report_path')} commit={judge_payload.get('eval_repo_commit')}"
+        )
 
 
 def _run_kernelbench_batch(args: argparse.Namespace) -> int:
@@ -740,6 +1275,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_triton(args)
     if args.command == "run-kernelbench":
         return _run_kernelbench(args)
+    if args.command == "run-musa":
+        return _run_musa(args)
     if args.command == "run-kernelbench-batch":
         return _run_kernelbench_batch(args)
     if args.command == "verify-kernelbench":

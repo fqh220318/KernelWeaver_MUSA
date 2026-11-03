@@ -3,4 +3,6 @@
 *.sh text eol=lf
 *.yaml text eol=lf
 *.md text eol=lf
+# Versioned guidance is identified by sha256: checkout bytes must be exact.
+configs/guidance/*.txt text eol=lf
 *.patch -text -whitespace

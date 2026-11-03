@@ -258,7 +258,7 @@ class DomainWiki:
                     raise ValueError(f"Duplicate Wiki page id {page_id}: {markdown}")
                 seen_ids.add(page_id)
                 pages.append({
-                    "path": str(markdown.relative_to(self.path)),
+                    "path": markdown.relative_to(self.path).as_posix(),
                     "frontmatter": frontmatter,
                     "body": body,
                 })

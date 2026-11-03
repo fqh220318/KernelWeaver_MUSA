@@ -35,7 +35,8 @@ def corpus_files(path: Path) -> list[Path]:
 
 
 def corpus_manifest(path: Path) -> dict:
-    hashes = {str(p.relative_to(path)): hashlib.sha256(p.read_bytes()).hexdigest() for p in corpus_files(path)}
+    # POSIX relative paths keep the freeze hash stable across Windows/Linux.
+    hashes = {p.relative_to(path).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in corpus_files(path)}
     digest = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
     return {"version": 1, "sha256": digest, "files": hashes}
 

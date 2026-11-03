@@ -11,6 +11,7 @@ but the recommended names are now only `quick`, `paper`, and `main`.
 from __future__ import annotations
 
 import copy
+import hashlib
 import os
 import re
 from pathlib import Path
@@ -63,6 +64,9 @@ _PROFILE_DIRS = {
     "measurement": _CONFIG_ROOT / "evaluation" / "measurement",
     "runtime": _CONFIG_ROOT / "runtime",
 }
+
+_GUIDANCE_DIR = _CONFIG_ROOT / "guidance"
+_GUIDANCE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 _LEGACY_EXPERIMENT_ALIASES = {
     "default": "quick",
@@ -188,6 +192,57 @@ def agent_provider_profile_choices(path: str | Path | None = None) -> list[str]:
 def runtime_profile_choices(path: str | Path | None = None) -> list[str]:
     del path
     return _profile_names("runtime")
+
+
+def prompt_guidance_choices(path: str | Path | None = None) -> list[str]:
+    """Names of the versioned prompt-guidance profiles under ``configs/guidance``.
+
+    Guidance is an explicit, recorded experimental factor (default OFF): a
+    profile is a plain-text file whose sha256 identifies the exact bytes that
+    were shown to the agents, so a guided run stays reproducible and auditable.
+    """
+    del path
+    if not _GUIDANCE_DIR.is_dir():
+        return []
+    return sorted(candidate.stem for candidate in _GUIDANCE_DIR.glob("*.txt"))
+
+
+def load_prompt_guidance(name: str) -> dict[str, Any]:
+    """Load one versioned guidance profile (``configs/guidance/<name>.txt``)."""
+    profile = str(name)
+    if not _GUIDANCE_NAME_PATTERN.match(profile):
+        raise ValueError(f"invalid prompt-guidance profile name: {profile!r}")
+    guidance_path = _GUIDANCE_DIR / f"{profile}.txt"
+    if not guidance_path.is_file():
+        raise ValueError(f"unknown prompt-guidance profile {profile!r} (expected {guidance_path})")
+    raw = guidance_path.read_bytes()
+    text = raw.decode("utf-8")
+    return {
+        "profile": profile,
+        "path": str(guidance_path),
+        "text": text,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "chars": len(text),
+    }
+
+
+def resolve_prompt_guidance(
+    explicit: str | None,
+    run_profile_name: str | None = None,
+) -> dict[str, Any] | None:
+    """Resolve the guidance profile for a run.
+
+    Precedence: CLI ``--guidance`` first, then the experiment profile's
+    ``prompt_guidance`` key.  Absent both -> ``None`` (unguided protocol, the
+    default).  An unknown or malformed profile raises instead of silently
+    falling back to a different protocol.
+    """
+    selected = explicit
+    if not selected and run_profile_name:
+        selected = (run_profile(run_profile_name) or {}).get("prompt_guidance")
+    if not selected:
+        return None
+    return load_prompt_guidance(str(selected))
 
 
 def kernelbench_preset_choices(path: str | Path | None = None) -> list[str]:

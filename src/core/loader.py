@@ -475,6 +475,20 @@ class KernelBenchLoader:
         )
         parts.extend(
             [
+                "",
+                "def _stark_dispatch_trace(selected_path: str, probe_status: str = 'pass') -> None:",
+                '    """Append one B-tier dispatch-trace record (contract: KB_DISPATCH_TRACE)."""',
+                '    trace_path = os.environ.get("KB_DISPATCH_TRACE")',
+                '    case_id = os.environ.get("KB_DISPATCH_CASE_ID")',
+                "    if not trace_path or not case_id:",
+                "        return",
+                '    with open(trace_path, "a", encoding="utf-8") as handle:',
+                "        json.dump(",
+                '            {"case_id": case_id, "selected_path": selected_path, "probe_status": probe_status},',
+                "            handle,",
+                "        )",
+                "        handle.write(\"\\n\")",
+                "",
                 "# <<<IMPROVE:musa_library>>>",
                 "# Replace the eager fallback with whitelisted torch_musa library calls.",
                 "# Keep the ModelNew interface and tensor shapes/dtypes unchanged.",
@@ -487,7 +501,10 @@ class KernelBenchLoader:
             parts,
             info,
             level=1,
-            forward_intro=["# Baseline fallback keeps the official PyTorch forward path."],
+            forward_intro=[
+                "# Baseline fallback keeps the official PyTorch forward path.",
+                '# After choosing a library path, call _stark_dispatch_trace("library_composition") once per forward.',
+            ],
         )
         return "\n".join(parts).rstrip() + "\n"
 
@@ -497,7 +514,12 @@ class KernelBenchLoader:
         dropped = {"from torch.utils.cpp_extension import load_inline"}
         lines = [line for line in lines if line.strip() not in dropped]
         required = ["import torch_musa"]
-        if not str(tier or "").strip().startswith("B"):
+        if str(tier or "").strip().startswith("B"):
+            # The B-tier dispatch trace needs JSON serialization and environment
+            # access.  Both are stdlib plumbing in the judge's import whitelist;
+            # hashlib is deliberately absent (A-tier only).
+            required.extend(["import json", "import os"])
+        else:
             required.extend(
                 [
                     "import hashlib",
