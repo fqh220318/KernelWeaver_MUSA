@@ -31,3 +31,6 @@ dist/
 .idea/
 .vscode/
 .tmp/
+
+runs_w3_kw/
+runs_w3_pyr/
