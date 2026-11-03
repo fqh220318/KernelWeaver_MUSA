@@ -279,7 +279,9 @@ class OpenAICompatibleProvider(AgentProvider):
             "Return only the full updated Python source code. No markdown fences.\n"
             "Preserve function signatures and task I/O. Apply the plan through the provided grounded anchor edits.\n"
             "Use semantic_profile only as an implementation hint; do not change task semantics or evaluator I/O.\n"
-            "Do not delete, rename, or move any existing # <<<IMPROVE:...>>> or # <<<END_IMPROVE>>> anchor markers."
+            "Do not delete, rename, or move any existing # <<<IMPROVE:...>>> or # <<<END_IMPROVE>>> anchor markers.\n"
+            "Apply the edits yourself and return the complete updated module.\n"
+            "Never return JSON, a patch list, an edit plan, or only the changed snippet: the response is executed as the whole submission."
         ) + _task_prompt_suffix(task, role="code")
         user = {
             "task_name": task.name,
