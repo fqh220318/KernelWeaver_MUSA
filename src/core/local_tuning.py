@@ -10,7 +10,7 @@ from dataclasses import dataclass, asdict
 import re
 
 from ..models import AnchorEdit, PlanProposal
-from ..utils import _ANCHOR_PATTERN, normalized_code_hash, preserve_anchor_scaffold
+from ..utils import normalized_code_hash, preserve_anchor_scaffold, scan_anchor_regions
 
 
 @dataclass(frozen=True)
@@ -47,11 +47,11 @@ def parameter_variants(code: str, backend: str | None) -> list[ParameterVariant]
 
 
 def _cuda_launch_variants(code: str) -> list[ParameterVariant]:
-    regions = [m for m in _ANCHOR_PATTERN.finditer(code) if m.group("name") == "cuda_cu"]
+    regions = [region for region in scan_anchor_regions(code).regions if region.name == "cuda_cu"]
     if len(regions) != 1:
         return []
     region = regions[0]
-    body = region.group("body")
+    body = code[region.body_start:region.body_end]
     # Mask C/C++ comments, preserving character offsets for one-literal patches.
     masked = re.sub(r"//[^\n]*|/\*.*?\*/", lambda m: " " * len(m[0]), body, flags=re.S)
     if not all(token in masked for token in ("__global__", "blockDim.x", "threadIdx.x")):
@@ -79,8 +79,8 @@ def _cuda_launch_variants(code: str) -> list[ParameterVariant]:
             continue
         if not re.search(rf"<<<\s*[^,;]+,\s*{name}\s*(?:,|>>>)", masked[declaration.end():]):
             continue
-        start = region.start("body") + declaration.start("value")
-        end = region.start("body") + declaration.end("value")
+        start = region.body_start + declaration.start("value")
+        end = region.body_start + declaration.end("value")
         # At most two adjacent powers of two. Keep warp alignment and <=512.
         for value in (original // 2, original * 2):
             if value not in (64, 128, 256, 512):

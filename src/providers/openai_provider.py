@@ -855,7 +855,15 @@ def _musa_eval_task_prompt_suffix(task: TaskSpec, role: str) -> str:
             "_stark_get_extension helper). Using nn.Linear / torch matmul / library calls as the core "
             "compute fails the static audit (Missing __global__ kernel definition). Keep at least one "
             "m.def(\"name\", ...) export in the musa_cpp region and never import "
-            "torch.utils.cpp_extension.load_inline."
+            "torch.utils.cpp_extension.load_inline. "
+            "Verified MUSA device-code facts for this stack: <musa_runtime.h> is enough to launch a "
+            "kernel; when a stream or a device guard is needed include "
+            "<torch_musa/csrc/core/MUSAStream.h> and/or <torch_musa/csrc/core/MUSAGuard.h> and use the "
+            "c10::musa namespace, e.g. c10::musa::MUSAGuard guard(x.device()); auto stream = "
+            "c10::musa::getCurrentMUSAStream(x.get_device()); kernel<<<grid, block, 0, stream.stream()>>>(...). "
+            "The MUSA headers live under torch_musa/csrc/core/; c10/musa/*, ATen/musa/* and c10/cuda/* do "
+            "not exist here, so never guess those paths. The scaffold already imports torch_musa, math "
+            "and hashlib; use math.sqrt for scales instead of importing more."
         )
     base = (
         "\nThis task is a MUSA operator-evaluation package scored by the official run_task.py judge on a "
@@ -1052,6 +1060,27 @@ def _debug_focus_hint(failure_stage: str | None, backend: str | None = None) -> 
         if failure_stage == "correctness":
             return "Prioritize CuTe index mapping, tile partitioning, reduction axes, and write-back layout."
         return "Prioritize the smallest local fix while preserving the CuTe scaffold."
+    if is_musa_backend(backend):
+        if failure_stage == "compile":
+            return (
+                "Prioritize the MUSA build: include the headers that exist on this stack "
+                "(<musa_runtime.h>, and <torch_musa/csrc/core/MUSAStream.h> or "
+                "<torch_musa/csrc/core/MUSAGuard.h> when a stream or a device guard is needed), "
+                "the m.def pybind export in _musa_cpp, the host wrapper signature, and the "
+                "reported mcc error line. c10/musa/*, ATen/musa/* and c10/cuda/* do not exist here."
+            )
+        if failure_stage == "runtime":
+            return (
+                "Prioritize MUSA device placement (tensors must be on the musa device), the "
+                "<<<grid, block, 0, stream>>> launch configuration, c10::musa::getCurrentMUSAStream, "
+                "synchronization, and int64 flattened indexing."
+            )
+        if failure_stage == "correctness":
+            return (
+                "Prioritize formulas, boundary handling for non-aligned shapes, fp32 accumulation, "
+                "mask semantics, and the output dtype/layout the task contract declares."
+            )
+        return "Prioritize the smallest local fix while preserving the MUSA anchor structure."
     if failure_stage == "compile":
         return "Prioritize syntax fixes, imports, Triton decorators, and function signatures."
     if failure_stage == "runtime":

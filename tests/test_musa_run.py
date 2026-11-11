@@ -78,6 +78,9 @@ def _write_task(task_dir: Path, tier: str = "B_library", task_id: str = "mock_b_
                 "family": "mock",
                 "problem_file": "problem.py",
                 "tensor_contract": {"input_dtypes": ["float32"]},
+                "tolerance_profiles": {
+                    "default": {"float32": {"atol": 0.001, "rtol": 0.001, "max_abs_error": 0.05}}
+                },
             }
         ),
         encoding="utf-8",
@@ -209,7 +212,17 @@ class MusaTraceScaffoldTests(unittest.TestCase):
             encoding="utf-8",
         )
         (task_dir / "task.json").write_text(
-            json.dumps({"tier": "B_library", "id": "nested_b", "problem_file": "problem.py"}),
+            json.dumps(
+                {
+                    "tier": "B_library",
+                    "id": "nested_b",
+                    "problem_file": "problem.py",
+                    "tensor_contract": {"input_dtypes": ["float32"]},
+                    "tolerance_profiles": {
+                        "default": {"float32": {"atol": 0.001, "rtol": 0.001, "max_abs_error": 0.05}}
+                    },
+                }
+            ),
             encoding="utf-8",
         )
         task = MusaTaskLoader().load_task_package(task_dir)

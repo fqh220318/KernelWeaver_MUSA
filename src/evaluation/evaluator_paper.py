@@ -148,7 +148,7 @@ class KernelBenchPaperEvaluator(Evaluator):
             )
 
         static_audit = _static_audit_enabled(config, backend)
-        eval_precision, ref_precision = _precision_settings(torch, backend)
+        eval_precision, audit_precision = _precision_settings(torch, backend, task, config)
         eval_kwargs: dict[str, Any] = {
             "original_model_src": task.reference_code,
             "custom_model_src": code,
@@ -163,7 +163,24 @@ class KernelBenchPaperEvaluator(Evaluator):
             "precision": eval_precision,
             "check_for_excessive_speedup": False,
         }
-        if static_audit:
+        tolerance = _tolerance_settings(task, config)
+        if tolerance is not None:
+            eval_kwargs["tolerance"] = tolerance
+        if static_audit and task.musa_contract is not None:
+            audit_ok, audit_errors, audit_warnings = _musa_static_audit(task, code)
+            if audit_warnings:
+                environment_logs.append(f"static_audit_warnings={audit_warnings}")
+            if not audit_ok:
+                return _failure_result(
+                    "compile",
+                    "static_audit_error",
+                    f"static_audit_errors={audit_errors}",
+                    *environment_logs,
+                )
+            environment_logs.append(f"static_audit=passed({audit_precision})")
+        elif static_audit:
+            # A plain KernelBench level task has no task package contract; only
+            # the evaluator's own flag is available for it.
             if _accepts_keyword(eval_kernel_against_ref, "static_check"):
                 eval_kwargs["static_check"] = True
                 environment_logs.append("static_audit=requested")
@@ -218,7 +235,7 @@ class KernelBenchPaperEvaluator(Evaluator):
             measure_ref_program_time=measure_ref_program_time,
             device=device,
             eager_fallback=eager_fallback,
-            ref_precision=ref_precision,
+            ref_precision=audit_precision,
         )
         speedups = _build_speedups(candidate_runtime, reference_runtimes)
         primary_reference = PRIMARY_REFERENCE if PRIMARY_REFERENCE in reference_runtimes else next(iter(reference_runtimes.keys()), PRIMARY_REFERENCE)
@@ -326,10 +343,75 @@ def _accepts_keyword(function: Callable[..., Any], keyword: str) -> bool:
         return False
 
 
-def _precision_settings(torch, backend: str) -> tuple[Any, str]:
-    if backend in {"tilelang", "cute"}:
-        return torch.bfloat16, "bf16"
-    return torch.float32, "fp32"
+_PRECISION_DTYPES = {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16"}
+
+
+def _precision_settings(torch, backend: str, task: TaskSpec, config: StarkConfig) -> tuple[Any, str]:
+    """Grade at the dtype the task package declares.
+
+    ``eval_kernel_against_ref`` casts both models to one ``precision``; the
+    judge instead runs every public case at that case's dtype.  A bf16 task
+    graded at fp32 against a 1e-4 tolerance fails on output that is numerically
+    correct for bf16 (observed: max_difference 7.67e-4 on
+    ``attn_sdpa_backward_dynamic_b``), so the dtype comes from
+    ``tensor_contract.input_dtypes`` and only an explicit config value overrides
+    it.
+    """
+    name = str(getattr(config, "paper_precision", None) or "").strip().lower()
+    if not name and task.musa_contract is not None:
+        name = task.musa_contract.precision
+    if not name:
+        # A plain KernelBench level task carries no task package contract.
+        return (torch.bfloat16, "bf16") if backend in {"tilelang", "cute"} else (torch.float32, "fp32")
+    dtype_name = _PRECISION_DTYPES.get(name)
+    if dtype_name is None:
+        raise ValueError(
+            f"Unsupported paper_precision={name!r}; expected one of {sorted(_PRECISION_DTYPES)}"
+        )
+    return getattr(torch, dtype_name), name
+
+
+def _tolerance_settings(task: TaskSpec, config: StarkConfig) -> dict[str, float] | float | None:
+    """The declared tolerance for the graded dtype; config overrides it."""
+    override = getattr(config, "paper_tolerance", None)
+    if override is not None:
+        return override
+    return task.musa_contract.tolerance() if task.musa_contract is not None else None
+
+
+def _load_static_checker():
+    """The evaluation repo's tier-aware source audit (standard library only)."""
+    from kernelbench import kernel_static_checker
+
+    return kernel_static_checker
+
+
+def _musa_static_audit(task: TaskSpec, code: str) -> tuple[bool, list[str], list[str]]:
+    """Run the audit the judge runs, with the judge's own parameters.
+
+    The official evaluator calls ``static_audit_kernel`` with the task's tier,
+    library policy, backend, precision, frozen list and ``kernel_scope``
+    (``run_task.py`` ``run_static_audit``).  ``eval_kernel_against_ref``'s
+    ``static_check`` flag has none of those parameters: it infers the tier from
+    the reference source and leaves the whole-problem entry-point checks at
+    their permissive default.  That mismatch is why the internal audit called a
+    ``torch.tanh`` epilogue candidate correct while the judge rejected it.
+    """
+    contract = task.musa_contract
+    if contract is None:
+        raise ValueError(
+            "MUSA static audit needs the task package contract; "
+            f"task {task.name!r} has none"
+        )
+    return _load_static_checker().static_audit_kernel(
+        code,
+        tier=contract.tier,
+        library_policy=contract.library_policy,
+        backend=task.backend or "musa",
+        precision=contract.precision,
+        frozen_paths=list(contract.frozen_paths),
+        kernel_scope=contract.kernel_scope,
+    )
 
 
 def _is_out_of_memory(torch, exc: Exception, backend: str) -> bool:

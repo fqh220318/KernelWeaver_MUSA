@@ -696,6 +696,7 @@ def _run_musa(args: argparse.Namespace) -> int:
             started_at,
             tokens,
             cost_log_path,
+            result=result,
         )
         run_path = save_run(result, args.output_dir, run_meta=run_meta)
         judge_payload = None
@@ -973,6 +974,7 @@ def _musa_run_meta(
     started_at: str,
     tokens: dict[str, Any],
     cost_log_path: Path,
+    result=None,
 ) -> dict[str, Any]:
     """MUSA run provenance required by the W3 preregistration."""
     run_name = config.run_profile or _resolve_run_name(args)
@@ -1012,6 +1014,11 @@ def _musa_run_meta(
         "task_package": str(Path(args.task_dir).expanduser().resolve()),
         "task_tier": tier,
         "workflow": workflow,
+        # What the judge actually received.  ``submitted_is_root`` is True only
+        # when the search produced no submittable candidate of its own.
+        "submitted_node_id": getattr(result, "best_node_id", None),
+        "submitted_is_root": getattr(result, "best_node_id", None) == "root",
+        "submission_reason": (getattr(result, "stats", None) or {}).get("submission_reason"),
         "run_profile": run_name,
         "search_profile": config.search_profile,
         "memory_profile": _memory_profile(args, config),
@@ -1079,6 +1086,11 @@ def _print_musa_run(result, run_path: Path, run_meta: dict[str, Any], judge_payl
     tokens = run_meta.get("tokens") or {}
     print(f"saved={run_path}")
     print(f"workflow={result.workflow} task={result.task_name} best_node={result.best_node_id} status={best.status}")
+    print(
+        f"submitted_node={run_meta.get('submitted_node_id')} "
+        f"submitted_is_root={run_meta.get('submitted_is_root')} "
+        f"reason={run_meta.get('submission_reason')}"
+    )
     print(
         f"run_profile={result.run_profile} search={result.search_profile} "
         f"evaluator={result.evaluator_profile} measurement={result.measurement_profile} "

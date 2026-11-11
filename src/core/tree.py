@@ -1,10 +1,56 @@
 from __future__ import annotations
 
+import ast
 import math
 import random
 from copy import deepcopy
 
 from ..models import EvaluationResult, PlanProposal, SearchNode, StarkConfig
+
+
+_STAGE_RANK = {None: 0, "compile": 1, "runtime": 2, "correctness": 3}
+
+
+def _is_valid_python(source_code: str) -> bool:
+    try:
+        ast.parse(source_code)
+    except SyntaxError:
+        return False
+    return True
+
+
+def select_submission_node(nodes: dict[str, SearchNode], root_id: str) -> tuple[str, str]:
+    """Choose the code to submit when no node passed correctness.
+
+    The judge has to score what the search actually produced.  A real
+    candidate that compiled -- or that at least parses as Python -- is strictly
+    more informative than the untouched scaffold, and submitting the scaffold
+    measured the template instead of the model.  Preference order is the one
+    the tree already uses: compiled before uncompiled, the furthest failure
+    stage first, then the deepest node and the earliest created.
+
+    Returns ``(node_id, reason)``; the root is returned only when no other node
+    is submittable source at all.
+    """
+    ranked: list[tuple[tuple[int, int, int, int], str]] = []
+    for index, (node_id, node) in enumerate(nodes.items()):
+        if node_id == root_id:
+            continue
+        if not (node.compile_ok or _is_valid_python(node.code)):
+            continue
+        key = (
+            0 if node.compile_ok else 1,
+            -_STAGE_RANK.get(node.latest_failure_stage, 0),
+            -node.depth,
+            index,
+        )
+        ranked.append((key, node_id))
+    if not ranked:
+        return root_id, "no_submittable_candidate"
+    ranked.sort()
+    best_node_id = ranked[0][1]
+    reason = "best_compiled_failure" if nodes[best_node_id].compile_ok else "best_parseable_failure"
+    return best_node_id, reason
 
 
 def _status_from_evaluation(evaluation: EvaluationResult) -> str:

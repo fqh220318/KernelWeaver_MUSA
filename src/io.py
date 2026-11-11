@@ -80,6 +80,11 @@ def save_run(
         **({"run_meta": run_meta} if run_meta is not None else {}),
         "config": asdict(run.config),
         "best_node_id": run.best_node_id,
+        # The node whose code is handed to the judge.  ``submitted_is_root``
+        # separates "the search produced nothing submittable" from "the model's
+        # best candidate was submitted", which the old reports could not tell.
+        "submitted_node_id": run.best_node_id,
+        "submitted_is_root": run.best_node_id == "root",
         "leaderboard": list(run.leaderboard),
         "leaderboard_history": [list(item) for item in run.leaderboard_history],
         "selection_history": list(run.selection_history),

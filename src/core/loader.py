@@ -25,7 +25,13 @@ from ..backends import (
     supported_kernelbench_backends_text,
 )
 from ..models import GroundedRegion, TaskSpec, TestCase
+from ..musa_contract import (
+    MusaContractError,
+    MusaTaskContract,
+    filter_allowed_imports,
+)
 from ..semantics import SemanticAnalyzer, SemanticProfile
+from ..utils import scan_anchor_regions
 
 
 class KernelBenchLoadError(ValueError):
@@ -340,6 +346,7 @@ class KernelBenchLoader:
         level: int | None,
         problem_id: int | None,
         tier: str | None = None,
+        contract: MusaTaskContract | None = None,
     ) -> str:
         """Build a MUSA scaffold, preserving the A-tier/B-tier contract split.
 
@@ -348,6 +355,11 @@ class KernelBenchLoader:
         ``torch.utils.cpp_extension.load_inline`` is CUDA-only.  B-tier
         (``B_library``) tasks must remain a library composition and therefore
         must **not** import the evaluator's extension loader.
+
+        ``contract`` is the task package's own declaration; its library policy
+        decides which reference imports may be inherited.  A scaffold is
+        generated source that the model must compile, so it is parsed here:
+        a template bug has to fail at load time, not inside every attempt.
         """
         normalized_tier = str(tier or "A_kernel").strip()
         if normalized_tier not in MUSA_TASK_TIERS:
@@ -355,10 +367,20 @@ class KernelBenchLoader:
                 f"Unsupported MUSA task tier: {tier!r}. Supported tiers: {', '.join(MUSA_TASK_TIERS)}."
             )
         if normalized_tier == "B_library":
-            return self._build_musa_library_scaffold(info, level=level, problem_id=problem_id)
-        return self._build_musa_extension_scaffold(
-            info, level=level, problem_id=problem_id
-        )
+            # No declared policy means no allowed library: the scaffold keeps
+            # only stdlib plumbing, which is the strictest reading of the tier.
+            scaffold = self._build_musa_library_scaffold(
+                info,
+                level=level,
+                problem_id=problem_id,
+                library_policy=contract.library_policy if contract else {},
+            )
+        else:
+            scaffold = self._build_musa_extension_scaffold(
+                info, level=level, problem_id=problem_id
+            )
+        self._validate_scaffold(scaffold, info.path)
+        return scaffold
 
     def _build_musa_extension_scaffold(
         self, info: ProblemInfo, level: int | None, problem_id: int | None
@@ -441,6 +463,15 @@ class KernelBenchLoader:
                 "#include <torch/extension.h>",
                 "#include <musa_runtime.h>",
                 "",
+                "// Verified on this device (built and run through kernelbench.musa_extension):",
+                "//   stream:  #include <torch_musa/csrc/core/MUSAStream.h>",
+                "//            auto stream = c10::musa::getCurrentMUSAStream(tensor.get_device());",
+                "//            kernel<<<grid, block, 0, stream.stream()>>>(...);",
+                "//   guard:   #include <torch_musa/csrc/core/MUSAGuard.h>",
+                "//            c10::musa::MUSAGuard device_guard(tensor.device());",
+                "// The MUSA headers live under torch_musa/csrc/core/.  c10/musa/*, ATen/musa/*",
+                "// and c10/cuda/* do not exist here; including them fails the mcc build.",
+                "",
                 "// Add MUSA kernels and exported host wrapper functions here.",
                 "# <<<END_IMPROVE>>>",
                 '"""',
@@ -462,10 +493,16 @@ class KernelBenchLoader:
         return "\n".join(parts).rstrip() + "\n"
 
     def _build_musa_library_scaffold(
-        self, info: ProblemInfo, level: int | None, problem_id: int | None
+        self,
+        info: ProblemInfo,
+        level: int | None,
+        problem_id: int | None,
+        library_policy: dict[str, Any] | None = None,
     ) -> str:
         del level, problem_id
-        imports = self._ensure_musa_imports(info.imports_block, tier="B_library")
+        imports = self._ensure_musa_imports(
+            info.imports_block, tier="B_library", library_policy=library_policy
+        )
         parts = self._imports_and_helpers(
             imports,
             helper_lines=[
@@ -516,20 +553,36 @@ class KernelBenchLoader:
         return "\n".join(parts).rstrip() + "\n"
 
     @staticmethod
-    def _ensure_musa_imports(imports: str, tier: str | None = None) -> str:
+    def _ensure_musa_imports(
+        imports: str,
+        tier: str | None = None,
+        library_policy: dict[str, Any] | None = None,
+    ) -> str:
+        """Return the scaffold import block for one MUSA tier.
+
+        An A-tier scaffold is the only supported device-compile path, so it
+        gets ``hashlib`` (extension name) and the evaluator's neutral
+        ``load_inline``; ``math`` is guaranteed for both tiers because the
+        reference fallback and the guided SDPA scale use ``math.sqrt``.
+
+        A B-tier scaffold may only import what the task's library policy
+        allows.  Inheriting the reference's own imports left a
+        non-whitelisted import (``hashlib`` on ``paged_kv_attention_b``)
+        outside every editable anchor, which the judge's
+        ``check_library_whitelist`` rejects before the submission is even
+        compiled.  Stdlib plumbing such as ``argparse`` stays because the
+        judge's whitelist accepts it.
+        """
         lines = [line for line in imports.splitlines() if line.strip()]
         dropped = {"from torch.utils.cpp_extension import load_inline"}
         lines = [line for line in lines if line.strip() not in dropped]
-        required = ["import torch_musa"]
+        required = ["import torch_musa", "import math"]
         if str(tier or "").strip().startswith("B"):
-            # The B-tier dispatch trace needs JSON serialization and environment
-            # access.  Both are stdlib plumbing in the judge's import whitelist;
-            # hashlib is deliberately absent (A-tier only).  ``math`` backs the
-            # explicit-scale guidance for torch_musa's fused
-            # ``scaled_dot_product_attention`` (``scale=1.0/math.sqrt(...)``):
-            # guarantee it here instead of relying on the model to add the
-            # import itself, which failed intermittently (2026-11-04).
-            required.extend(["import json", "import os", "import math"])
+            lines = filter_allowed_imports("\n".join(lines), library_policy).splitlines()
+            # The B-tier dispatch trace needs JSON serialization and
+            # environment access; both are stdlib plumbing in the judge's
+            # import whitelist.
+            required.extend(["import json", "import os"])
         else:
             required.extend(
                 [
@@ -677,13 +730,15 @@ class KernelBenchLoader:
 
     @staticmethod
     def _extract_signature(source: str, node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
-        segment = ast.get_source_segment(source, node)
-        if not segment:
-            raise KernelBenchLoadError(f"Could not extract signature for {node.name}")
-        first_line = segment.splitlines()[0].strip()
-        if first_line.endswith(":"):
-            first_line = first_line[:-1]
-        return first_line[4:].strip() if first_line.startswith('def ') else first_line
+        """Regenerate ``name(params)`` from the AST, never from the first line.
+
+        Reading only the first source line of ``def`` truncated every multi-line
+        signature, so ``_append_class_body`` wrote ``def __init__(...,:`` into
+        the scaffold and no candidate could ever compile.  ``ast.unparse`` keeps
+        defaults, annotations, ``*args``, ``**kwargs`` and keyword-only markers.
+        """
+        del source
+        return f"{node.name}({ast.unparse(node.args)})"
 
     @staticmethod
     def _extract_body(source: str, node: ast.FunctionDef | ast.AsyncFunctionDef, drop_super_init: bool) -> str:
@@ -728,17 +783,21 @@ class KernelBenchLoader:
 
     @staticmethod
     def _extract_grounded_regions(source_code: str) -> list[GroundedRegion]:
-        pattern = re.compile(r"(?ms)^[ \t]*#\s*<<<IMPROVE:(?P<name>[^>]+)>>>\s*\n(?P<body>.*?)(?=^[ \t]*#\s*<<<END_IMPROVE>>>)")
+        """Describe the scaffold's editable regions from the shared anchor scan."""
+        scan = scan_anchor_regions(source_code)
+        if scan.errors:
+            raise KernelBenchLoadError(
+                "Generated scaffold has malformed IMPROVE anchors: " + "; ".join(scan.errors)
+            )
         regions: list[GroundedRegion] = []
-        for match in pattern.finditer(source_code):
-            start_line = source_code.count("\n", 0, match.start()) + 1
-            end_line = source_code.count("\n", 0, match.end()) + 1
-            name = match.group("name")
-            excerpt = textwrap.dedent(match.group("body")).strip("\n")
+        for region in scan.regions:
+            start_line = source_code.count("\n", 0, region.begin_start) + 1
+            end_line = source_code.count("\n", 0, region.end) + 1
+            excerpt = textwrap.dedent(source_code[region.body_start:region.body_end]).strip("\n")
             regions.append(
                 GroundedRegion(
-                    anchor_name=name,
-                    region_role=_region_role(name),
+                    anchor_name=region.name,
+                    region_role=_region_role(region.name),
                     start_line=start_line,
                     end_line=end_line,
                     source_excerpt=excerpt,
@@ -746,6 +805,17 @@ class KernelBenchLoader:
                 )
             )
         return regions
+
+    @staticmethod
+    def _validate_scaffold(source_code: str, problem_path: Path) -> None:
+        try:
+            compile(source_code, "<musa-scaffold>", "exec")
+        except SyntaxError as exc:
+            raise KernelBenchLoadError(
+                f"Generated MUSA scaffold for {problem_path} is not valid Python at "
+                f"line {exc.lineno}: {exc.msg}; the loader template must be fixed, "
+                "not the model output."
+            ) from exc
 
     @staticmethod
     def _task_name(level: int, problem_id: int, path: Path) -> str:
@@ -775,6 +845,7 @@ class MusaTaskPackage:
     problem_path: Path
     problem_source: str
     precision: str | None
+    contract: MusaTaskContract
 
 
 class MusaTaskLoadError(KernelBenchLoadError):
@@ -811,7 +882,11 @@ class MusaTaskLoader(KernelBenchLoader):
         package = self.inspect_task_package(task_dir)
         info = self._inspect_problem(package.problem_path)
         scaffold = self._build_musa_scaffold(
-            info, level=None, problem_id=None, tier=package.tier
+            info,
+            level=None,
+            problem_id=None,
+            tier=package.tier,
+            contract=package.contract,
         )
         grounded_regions = self._extract_grounded_regions(scaffold)
         semantic_profile = self._build_semantic_profile(
@@ -848,6 +923,7 @@ class MusaTaskLoader(KernelBenchLoader):
             source_root=str(package.task_dir),
             grounded_regions=grounded_regions,
             semantic_profile=semantic_profile,
+            musa_contract=package.contract,
         )
 
     def inspect_task_package(self, task_dir: str | Path) -> MusaTaskPackage:
@@ -881,9 +957,10 @@ class MusaTaskLoader(KernelBenchLoader):
         public_cases_payload = self._read_json(root / "public_cases.json") if (root / "public_cases.json").is_file() else {}
         cases = public_cases_payload.get("cases") if isinstance(public_cases_payload, dict) else []
         public_cases = [case for case in cases or [] if isinstance(case, dict)]
-        contract = task_json.get("tensor_contract") or {}
-        dtypes = contract.get("input_dtypes") if isinstance(contract, dict) else None
-        precision = str(dtypes[0]) if isinstance(dtypes, list) and dtypes else None
+        try:
+            contract = MusaTaskContract.from_task_package(root, task_json, public_cases)
+        except MusaContractError as exc:
+            raise MusaTaskLoadError(str(exc)) from exc
         return MusaTaskPackage(
             task_dir=root,
             task_id=str(task_json.get("id") or root.name),
@@ -893,7 +970,8 @@ class MusaTaskLoader(KernelBenchLoader):
             public_cases=public_cases,
             problem_path=problem_path,
             problem_source=problem_path.read_text(encoding="utf-8"),
-            precision=precision,
+            precision=contract.precision,
+            contract=contract,
         )
 
     @staticmethod

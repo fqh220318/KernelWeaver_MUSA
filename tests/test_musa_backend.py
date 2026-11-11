@@ -142,6 +142,9 @@ class MusaTaskLoaderTests(unittest.TestCase):
                     "family": "gemm",
                     "problem_file": "problem.py",
                     "tensor_contract": {"input_dtypes": ["float32"]},
+                    "tolerance_profiles": {
+                        "default": {"float32": {"atol": 0.001, "rtol": 0.001, "max_abs_error": 0.05}}
+                    },
                 }
             ),
             encoding="utf-8",

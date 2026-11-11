@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .semantics.schema import SemanticProfile
+
+if TYPE_CHECKING:
+    from .musa_contract import MusaTaskContract
 
 
 @dataclass(slots=True)
@@ -59,6 +62,9 @@ class TaskSpec:
     source_root: str | None = None
     grounded_regions: list[GroundedRegion] = field(default_factory=list)
     semantic_profile: SemanticProfile | None = None
+    # The task package's own judge contract (tier, dtype/tolerance, library
+    # policy, kernel scope, frozen list).  Only MUSA task packages declare one.
+    musa_contract: MusaTaskContract | None = None
 
     def strategy_map(self) -> dict[str, StrategySpec]:
         return {strategy.name: strategy for strategy in self.strategy_catalog}
@@ -221,6 +227,11 @@ class StarkConfig:
     # None means "backend default": MUSA audits statically before compiling,
     # every other backend keeps the historical behavior (no extra audit).
     kernelbench_static_check: bool | None = None
+    # Explicit grader overrides.  None keeps the task package's own contract
+    # (dtype from tensor_contract.input_dtypes, tolerance from the case's
+    # declared profile); a user who sets one takes responsibility for it.
+    paper_precision: str | None = None
+    paper_tolerance: float | dict[str, float] | None = None
     reference_modes: list[str] = field(default_factory=lambda: ["torch_eager"])
     # Hard wall-clock guard for one isolated KernelBench evaluation. This is
     # backend-neutral and covers compilation, correctness, and measurement.

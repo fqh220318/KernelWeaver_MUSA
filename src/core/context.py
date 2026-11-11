@@ -4,7 +4,7 @@ import math
 
 from ..models import AgentContext, NodeSnapshot, StarkConfig
 from .tree import TreeMemory
-from ..utils import changed_anchor_excerpts, last_log_excerpt, normalized_code_hash
+from ..utils import changed_anchor_excerpts, failure_log_excerpt, normalized_code_hash
 
 
 def snapshot_node(tree: TreeMemory, node_id: str) -> NodeSnapshot:
@@ -35,7 +35,7 @@ def snapshot_node(tree: TreeMemory, node_id: str) -> NodeSnapshot:
         speedup=node.speedup if node.speedup is not None and math.isfinite(node.speedup) else None,
         delta_vs_root=delta_vs_root,
         delta_vs_parent=delta_vs_parent,
-        failure_log_excerpt=last_log_excerpt(node.logs),
+        failure_log_excerpt=failure_log_excerpt(node.logs),
         code_hash=normalized_code_hash(node.code),
         plan_summary=node.plan_summary,
         anchor_edits=[

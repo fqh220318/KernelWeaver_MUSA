@@ -18,12 +18,18 @@ from __future__ import annotations
 from ..agents import CodeAgent, DebugAgent, PlanAgent
 from .context import build_code_context, build_debug_context, build_plan_context, snapshot_node
 from ..models import AgentContext, AnchorEdit, EvaluationResult, PlanProposal, RunResult, SearchNode, StarkConfig, TaskSpec
-from .tree import TreeMemory
+from .tree import TreeMemory, select_submission_node
 from .long_term_memory import TaskExperienceJournal
 from ..knowledge import load_operator_memory
 from .local_tuning import choose_local_variant
 from .profile_feedback import profile_live_candidate
-from ..utils import extract_anchor_names, normalize_anchor_scaffold, preserve_anchor_scaffold, shorten_runtime
+from ..utils import (
+    AnchorScaffoldError,
+    extract_anchor_names,
+    normalize_anchor_scaffold,
+    preserve_anchor_scaffold,
+    shorten_runtime,
+)
 
 
 def _node_status_from_evaluation(evaluation: EvaluationResult) -> str:
@@ -85,15 +91,18 @@ def _invalid_anchor_evaluation(code: str, proposal: PlanProposal) -> EvaluationR
     )
 
 
-def _broken_anchor_evaluation(parent_code: str, candidate_code: str) -> EvaluationResult:
+def _broken_anchor_evaluation(parent_code: str, candidate_code: str, reason: str | None = None) -> EvaluationResult:
     expected = extract_anchor_names(parent_code)
     observed = extract_anchor_names(candidate_code)
+    detail = f"broken_anchor_markers: expected={expected}; observed={observed}"
+    if reason:
+        detail = f"{detail}; {reason}"
     return EvaluationResult(
         compile_ok=False,
         correct=False,
         runtime=None,
         score=float("inf"),
-        logs=[f"broken_anchor_markers: expected={expected}; observed={observed}"],
+        logs=[detail],
         failure_type="broken_anchor_markers",
         failure_stage="compile",
     )
@@ -216,7 +225,10 @@ def _evaluate_plan_code(
         stats["invalid_proposals"] += 1
         return selected_node.code, _invalid_anchor_evaluation(selected_node.code, proposal)
     candidate_code = code_agent.run(task, selected_node, proposal, code_context)
-    normalized_code = normalize_anchor_scaffold(selected_node.code, candidate_code)
+    try:
+        normalized_code = normalize_anchor_scaffold(selected_node.code, candidate_code)
+    except AnchorScaffoldError as exc:
+        return candidate_code, _broken_anchor_evaluation(selected_node.code, candidate_code, str(exc))
     if normalized_code is None:
         return candidate_code, _broken_anchor_evaluation(selected_node.code, candidate_code)
     return normalized_code, evaluator.evaluate(task, normalized_code, config)
@@ -232,7 +244,10 @@ def _evaluate_debug(
 ) -> tuple[PlanProposal, str, EvaluationResult]:
     candidate_code = debug_agent.run(task, selected_node, debug_context)
     proposal = _build_debug_proposal(selected_node)
-    normalized_code = normalize_anchor_scaffold(selected_node.code, candidate_code)
+    try:
+        normalized_code = normalize_anchor_scaffold(selected_node.code, candidate_code)
+    except AnchorScaffoldError as exc:
+        return proposal, candidate_code, _broken_anchor_evaluation(selected_node.code, candidate_code, str(exc))
     if normalized_code is None:
         return proposal, candidate_code, _broken_anchor_evaluation(selected_node.code, candidate_code)
     return proposal, normalized_code, evaluator.evaluate(task, normalized_code, config)
@@ -249,7 +264,15 @@ def _finalize_run(
     selection_exclusions: list[dict[str, str]],
     workflow: str,
 ) -> RunResult:
-    best_node_id = tree.leaderboard[0] if tree.leaderboard else tree.root_id
+    if tree.leaderboard:
+        best_node_id = tree.leaderboard[0]
+        stats["submission_reason"] = "leaderboard_correct"
+    else:
+        # No node passed correctness: submit the best real candidate instead of
+        # the untouched scaffold, so the judge grades the model's work rather
+        # than the template.  ``submitted_is_root`` records the residual case.
+        best_node_id, submission_reason = select_submission_node(tree.nodes, tree.root_id)
+        stats["submission_reason"] = submission_reason
     best_node = tree.get_node(best_node_id)
     stats["pruned_count"] = len(tree.pruned_nodes)
     return RunResult(
