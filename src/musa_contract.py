@@ -64,6 +64,13 @@ class MusaTaskContract:
     library_policy: dict[str, Any]
     kernel_scope: dict[str, Any] | None
     frozen_paths: tuple[str, ...]
+    # Dispatch paths the task package's public cases declare (``expected_path``
+    # in public_cases.json).  The evaluator's B-tier static gate compares the
+    # paths recorded in candidate code against this set so a candidate that
+    # records a different path fails fast in the search loop instead of only at
+    # the official judge (R3B: kW ragged/paged_kv mislabeled a correct fused
+    # implementation as ``library_composition`` and the judge rejected it).
+    expected_paths: tuple[str, ...] = ()
 
     @classmethod
     def from_task_package(
@@ -111,6 +118,13 @@ class MusaTaskContract:
         library_policy = task_json.get("library_policy") or {}
         kernel_scope = task_json.get("kernel_scope")
         frozen = (task_json.get("starter") or {}).get("frozen") or []
+        expected_paths = tuple(
+            dict.fromkeys(
+                str(case.get("expected_path")).strip()
+                for case in (public_cases or [])
+                if isinstance(case, dict) and case.get("expected_path")
+            )
+        )
         return cls(
             tier=tier,
             input_dtypes=input_dtypes,
@@ -126,6 +140,7 @@ class MusaTaskContract:
             library_policy=dict(library_policy),
             kernel_scope=dict(kernel_scope) if isinstance(kernel_scope, dict) else None,
             frozen_paths=tuple(str(path) for path in frozen),
+            expected_paths=expected_paths,
         )
 
     @property

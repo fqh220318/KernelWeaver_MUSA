@@ -43,6 +43,9 @@ def _ensure_kernelbench_on_sys_path(task: TaskSpec | None = None) -> None:
 _B_TIER_TRACE_CALL = re.compile(
     r"_stark_dispatch_trace\(\s*['\"](fused_library|library_composition|custom_fallback)['\"]"
 )
+_B_TIER_TRACE_PATHS = re.compile(
+    r"['\"](fused_library|library_composition|custom_fallback)['\"]"
+)
 
 
 def _musa_b_tier_trace_error(task: TaskSpec, code: str, backend: str) -> str | None:
@@ -53,24 +56,54 @@ def _musa_b_tier_trace_error(task: TaskSpec, code: str, backend: str) -> str | N
     numerically correct.  The model therefore never saw the missing-trace error
     and never entered the debug loop.  This static gate makes the contract
     fail-fast so the debug agent can repair the candidate inside the same run.
+
+    Since R3B the gate also compares the recorded paths against the task
+    package's ``public_cases.json`` expectations.  KW ragged/paged_kv candidates
+    were numerically correct but recorded ``library_composition`` while every
+    public case expects ``fused_library``; the judge rejected them and the search
+    never saw the mismatch.  Checking the literal here gives the debug loop the
+    judge's expected value instead of a generic "missing trace" error.
     """
     if not is_musa_backend(backend):
         return None
     tags = {str(tag).lower() for tag in (getattr(task, "tags", []) or [])}
     if "b_library" not in tags:
         return None
+    recorded: list[str] = []
+    trace_lines: list[str] = []
     for line in code.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if _B_TIER_TRACE_CALL.search(stripped):
-            return None
-    return (
-        "static_audit_errors: b_tier_dispatch_trace_missing: forward must contain a real "
-        "(not commented) call _stark_dispatch_trace('<path>') with one of fused_library / "
-        "library_composition / custom_fallback; the public B-tier cases here expect fused_library. "
-        "Replace the scaffold PLACEHOLDER comment with that call inside forward."
-    )
+        if "_stark_dispatch_trace" in stripped:
+            trace_lines.append(stripped)
+            recorded.extend(_B_TIER_TRACE_PATHS.findall(stripped))
+    contract = getattr(task, "musa_contract", None)
+    expected = tuple(getattr(contract, "expected_paths", ()) or ())
+    if not trace_lines or not recorded:
+        expected_hint = (
+            f" The public cases of this task expect selected_path {sorted(expected)}." if expected else ""
+        )
+        return (
+            "static_audit_errors: b_tier_dispatch_trace_missing: forward must contain a real "
+            "(not commented) call _stark_dispatch_trace('<path>') with one of fused_library / "
+            "library_composition / custom_fallback; the public B-tier cases here expect fused_library. "
+            "Replace the scaffold PLACEHOLDER comment with that call inside forward." + expected_hint
+        )
+    if expected:
+        unexpected = sorted({path for path in recorded if path not in expected})
+        if unexpected:
+            return (
+                "static_audit_errors: b_tier_dispatch_trace_path_mismatch: candidate records "
+                f"selected_path {unexpected} but the task package's public cases expect "
+                f"{sorted(expected)}. Each forward must record exactly the expected path for these "
+                "cases; the official judge compares the recorded path per case. Do not record a "
+                "fallback path the judge will reject: a single whitelisted library call (torch.bmm, "
+                "torch.nn.functional.scaled_dot_product_attention, ...) is fused_library, and do not "
+                "probe private torch APIs (e.g. torch._grouped_mm does not exist on this stack) when "
+                "deciding the label."
+            )
+    return None
 
 
 def _selected_reference_modes(config: StarkConfig) -> list[str]:
