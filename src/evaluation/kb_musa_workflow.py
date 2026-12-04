@@ -755,6 +755,7 @@ class KbMusaEvaluator:
         binding: KbMusaBinding,
         *,
         judge_runner: JudgeRunner | None = None,
+        allow_cost_log_before_first_judge: bool = False,
     ) -> None:
         if not isinstance(binding, KbMusaBinding):
             raise KbMusaWorkflowError(
@@ -764,6 +765,7 @@ class KbMusaEvaluator:
             raise KbMusaWorkflowError("judge_runner must be callable or None.")
         self.binding = binding
         self._judge_runner = judge_runner
+        self._allow_cost_log_before_first_judge = bool(allow_cost_log_before_first_judge)
         self._attempts: list[dict[str, Any]] = []
         self._attempt_index = 0
         self._output_ready = False
@@ -946,7 +948,15 @@ class KbMusaEvaluator:
                     raise KbMusaWorkflowError(
                         f"output_root exists but is not a directory: {root}"
                     )
-                if any(root.iterdir()):
+                entries = list(root.iterdir())
+                cost_log_only = (
+                    self._allow_cost_log_before_first_judge
+                    and len(entries) == 1
+                    and entries[0].name == "cost_http.jsonl"
+                    and entries[0].is_file()
+                    and not entries[0].is_symlink()
+                )
+                if entries and not cost_log_only:
                     raise KbMusaWorkflowError(
                         f"output directory already exists and is not empty: {root}; "
                         "run-kb-musa never overwrites an earlier run"

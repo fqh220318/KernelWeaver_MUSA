@@ -1041,12 +1041,19 @@ def _run_kb_musa(args: argparse.Namespace) -> int:
     config.evaluation_profile = "kb_musa_single_task"
     config.kernelbench_evaluator = "kb_musa_official"
 
-    evaluator = kb_musa_workflow.KbMusaEvaluator(binding)
+    evaluator = kb_musa_workflow.KbMusaEvaluator(
+        binding, allow_cost_log_before_first_judge=True
+    )
     provider = None
     portfolio = None
     deliberation_events: list[dict[str, Any]] = []
     phase_transition = None
     phase1_result = None
+    cost_env_keys = ("PYRAMID_COST_LOG", "PYRAMID_COST_TASK", "PYRAMID_COST_METHOD")
+    previous_cost_env = {key: os.environ.get(key) for key in cost_env_keys}
+    os.environ["PYRAMID_COST_LOG"] = str(binding.output_root / "cost_http.jsonl")
+    os.environ["PYRAMID_COST_TASK"] = binding.task.name
+    os.environ["PYRAMID_COST_METHOD"] = "run-kb-musa"
     started_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
     wall_start = time.monotonic()
     try:
@@ -1085,8 +1092,9 @@ def _run_kb_musa(args: argparse.Namespace) -> int:
         finished_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
         wall_seconds = round(time.monotonic() - wall_start, 3)
         tokens = _token_summary(binding.output_root / "cost_http.jsonl")
-        cost_cny = _estimate_cost_cny(tokens, None, None)
         provider_info = _provider_meta(provider)
+        missing_model_records = bool(provider_info["models"]) and tokens.get("accounting_status") == "no_http_records"
+        cost_cny = None if missing_model_records else _estimate_cost_cny(tokens, None, None)
         provider_info["provider_name"] = (
             None if provider is None else _resolve_provider_name(args, run_name)
         )
@@ -1124,7 +1132,9 @@ def _run_kb_musa(args: argparse.Namespace) -> int:
             "status": "unavailable", "reason": "mcu_not_configured", "metrics": None,
         }
         run_meta["cost_reason"] = None
-        if tokens.get("accounting_status") in {"unparsable", "usage_incomplete"}:
+        if missing_model_records:
+            run_meta["cost_reason"] = "no_http_records_for_model_provider"
+        elif tokens.get("accounting_status") in {"unparsable", "usage_incomplete"}:
             run_meta["cost_reason"] = str(tokens.get("accounting_status"))
         elif cost_cny is None and int(tokens.get("requests") or 0) > 0:
             run_meta["cost_reason"] = "price_unavailable"
@@ -1143,8 +1153,15 @@ def _run_kb_musa(args: argparse.Namespace) -> int:
     except OSError as exc:
         raise SystemExit(f"run-kb-musa: could not write run artifacts: {exc}") from exc
     finally:
-        if provider is not None:
-            _close_provider(provider)
+        try:
+            if provider is not None:
+                _close_provider(provider)
+        finally:
+            for key, value in previous_cost_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
     best = result.nodes[result.best_node_id]
     print(f"saved={run_path}")

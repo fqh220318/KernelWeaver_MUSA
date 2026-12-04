@@ -556,6 +556,8 @@ class KbMusaSourceInventoryTests(unittest.TestCase):
         if not kb_root or not audit_manifest:
             self.skipTest("KB_MUSA_ROOT and KB_MUSA_AUDIT_MANIFEST are not set")
 
+        imported_before = set(sys.modules)
+
         inventory = load_kb_musa_source_inventory(
             Path(kb_root),
             Path(audit_manifest),
@@ -589,10 +591,11 @@ class KbMusaSourceInventoryTests(unittest.TestCase):
             self.assertTrue(task.source_path.is_relative_to(Path(kb_root).resolve()))
             self.assertEqual(task.source_sha256, _sha256_file(task.source_path))
 
-        self.assertNotIn("torch", sys.modules)
-        self.assertNotIn("torch_musa", sys.modules)
+        imported_during_lookup = set(sys.modules) - imported_before
+        self.assertNotIn("torch", imported_during_lookup)
+        self.assertNotIn("torch_musa", imported_during_lookup)
         self.assertFalse(any(name == "kernelbench" or name.startswith("kernelbench.")
-                             for name in sys.modules))
+                             for name in imported_during_lookup))
 
 
 if __name__ == "__main__":

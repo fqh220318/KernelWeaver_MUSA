@@ -779,6 +779,21 @@ class FailClosedTests(unittest.TestCase):
             (binding.output_root / "run.json").read_text(encoding="utf-8"), "{}"
         )
 
+    def test_cost_log_exception_keeps_unrelated_files_protected(self) -> None:
+        binding = _make_binding(self.base)
+        binding.output_root.mkdir(parents=True)
+        (binding.output_root / "cost_http.jsonl").write_text("{}\n", encoding="utf-8")
+        sentinel = binding.output_root / "unexpected.txt"
+        sentinel.write_text("keep\n", encoding="utf-8")
+        judge = _ScriptedJudge([_PASS])
+        evaluator = KbMusaEvaluator(
+            binding, judge_runner=judge, allow_cost_log_before_first_judge=True
+        )
+        with self.assertRaises(KbMusaWorkflowError):
+            evaluator.evaluate(binding.task, "# candidate\n", StarkConfig(max_attempts=1))
+        self.assertEqual(judge.calls, [])
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep\n")
+
     def test_output_root_that_is_a_file_fails_closed(self) -> None:
         binding = _make_binding(self.base)
         binding.output_root.write_text("not a directory\n", encoding="utf-8")

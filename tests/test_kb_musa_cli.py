@@ -1281,6 +1281,7 @@ class SyntheticCliTests(unittest.TestCase):
         )
         meta = payload["run_meta"]
         self.assertEqual(meta["attempts"]["count"], 3)
+
         self.assertTrue(meta["provider_invoked"])
         self.assertFalse(meta["model_invoked"])
         self.assertEqual(
@@ -1311,6 +1312,90 @@ class SyntheticCliTests(unittest.TestCase):
                 record["candidate_sha256"],
                 _sha256_bytes(candidate_text.encode("utf-8")),
             )
+
+    def test_generation_writes_http_usage_to_its_own_output(self) -> None:
+        from src.experiment.resource_cost import http_attempt
+
+        class MeteredProvider(_ScriptedKbProvider):
+            def propose_plan(self, task, node, context):
+                with http_attempt("test-model") as event:
+                    event.update({"input_tokens": 30, "output_tokens": 10, "total_tokens": 40})
+                return super().propose_plan(task, node, context)
+
+        provider = MeteredProvider()
+        judge = _ScriptedJudge([_FAIL_COMPILE, _FAIL_COMPILE, _PASS])
+        old_log = os.environ.get("PYRAMID_COST_LOG")
+        with _active(*_patched_synthetic(self.env, judge, provider)):
+            self.assertEqual(main(_base_args(self.env, self.out, self.cache)
+                                  + ["--max-attempts", "2"]), 0)
+        self.assertEqual(os.environ.get("PYRAMID_COST_LOG"), old_log)
+        self.assertTrue((self.out / "cost_http.jsonl").is_file())
+        meta = json.loads((self.out / "run.json").read_text(encoding="utf-8"))["run_meta"]
+        self.assertEqual(meta["tokens"]["requests"], 1)
+        self.assertEqual(meta["tokens"]["total_tokens"], 40)
+        self.assertEqual(meta["tokens"]["accounting_status"], "complete")
+        self.assertIsNone(meta["cost_cny"])
+        self.assertEqual(meta["cost_reason"], "price_unavailable")
+
+    def test_deliberation_cost_log_before_first_judge_is_accepted(self) -> None:
+        from src.experiment.resource_cost import http_attempt
+
+        class MeteredDeliberation:
+            last_events = []
+
+            def run(self, task, config):
+                with http_attempt("test-deliberation-model") as event:
+                    event.update({"input_tokens": 12, "output_tokens": 8,
+                                  "total_tokens": 20})
+                return None
+
+            def close(self):
+                pass
+
+        provider = _ScriptedKbProvider()
+        judge = _ScriptedJudge([_FAIL_COMPILE, _FAIL_COMPILE, _PASS])
+        with _active(*_patched_synthetic(self.env, judge, provider),
+                     mock.patch("src.cli._build_musa_deliberation_runner",
+                                return_value=MeteredDeliberation())):
+            self.assertEqual(main(_base_args(self.env, self.out, self.cache)
+                                  + ["--max-attempts", "2", "--deliberation"]), 0)
+        self.assertEqual(len(judge.calls), 3)
+        meta = json.loads((self.out / "run.json").read_text(encoding="utf-8"))["run_meta"]
+        self.assertEqual(meta["tokens"]["requests"], 1)
+        self.assertEqual(meta["tokens"]["total_tokens"], 20)
+        self.assertTrue((self.out / "cost_http.jsonl").is_file())
+
+    def test_model_without_http_records_has_unknown_cost(self) -> None:
+        from types import SimpleNamespace
+
+        provider = _ScriptedKbProvider()
+        provider.config = SimpleNamespace(model="test-model")
+        judge = _ScriptedJudge([_FAIL_COMPILE, _FAIL_COMPILE, _PASS])
+        with _active(*_patched_synthetic(self.env, judge, provider)):
+            self.assertEqual(main(_base_args(self.env, self.out, self.cache)
+                                  + ["--max-attempts", "2"]), 0)
+        meta = json.loads((self.out / "run.json").read_text(encoding="utf-8"))["run_meta"]
+        self.assertEqual(meta["tokens"]["accounting_status"], "no_http_records")
+        self.assertIsNone(meta["cost_cny"])
+        self.assertEqual(meta["cost_reason"], "no_http_records_for_model_provider")
+
+    def test_phase_two_records_root_revalidation_and_phase_one_run(self) -> None:
+        provider = _ScriptedKbProvider()
+        judge = _ScriptedJudge([_FAIL_COMPILE, _FAIL_COMPILE, _PASS, _PASS, _PASS])
+        with _active(*_patched_synthetic(self.env, judge, provider)):
+            self.assertEqual(main(_base_args(self.env, self.out, self.cache) + [
+                "--max-attempts", "3", "--phase-two-split-attempts", "2",
+            ]), 0)
+        self.assertEqual(len(judge.calls), 5)
+        payload = json.loads((self.out / "run.json").read_text(encoding="utf-8"))
+        meta = payload["run_meta"]
+        self.assertEqual(meta["phase_transition"]["status"], "rerooted")
+        self.assertEqual(meta["phase_transition"]["diagnostics_status"], "unavailable")
+        self.assertEqual(meta["attempts"]["count"], 5)
+        self.assertTrue((self.out / "phase1" / "run.json").is_file())
+        self.assertEqual(payload["nodes"]["root"]["code"],
+                         json.loads((self.out / "phase1" / "run.json").read_text(encoding="utf-8"))
+                         ["nodes"][meta["phase_transition"]["phase1_best_node_id"]]["code"])
 
     def test_generation_all_failure_keeps_real_candidate_and_infinite_score(self) -> None:
         provider = _ScriptedKbProvider()
