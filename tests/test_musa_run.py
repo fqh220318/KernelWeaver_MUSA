@@ -11,7 +11,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import stark.cli as stark_cli
 from stark.cli import _build_parser, main
 from src.config import (
     load_prompt_guidance,
@@ -65,6 +67,20 @@ def _problem_source(forward_body: str = "return x + 1.0") -> str:
             "",
         ]
     )
+
+
+def _write_eval_repo(root: Path) -> Path:
+    """Minimal MUSA-aware KernelBench checkout for the resolver.
+
+    Only the entry points ``resolve_evaluation_repo`` validates are created; no
+    kernelbench symbol is imported because the mock task fails the static trace
+    gate before the evaluator reaches the import.
+    """
+    package = root / "src" / "kernelbench"
+    package.mkdir(parents=True, exist_ok=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "gpu.py").write_text("def is_gpu_available():\n    return False\n", encoding="utf-8")
+    return root
 
 
 def _write_task(task_dir: Path, tier: str = "B_library", task_id: str = "mock_b_v0") -> Path:
@@ -289,6 +305,7 @@ class RunMusaCliTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         self.task_dir = _write_task(self.root / "task")
+        self.eval_repo = _write_eval_repo(self.root / "eval_repo")
 
     def tearDown(self):
         clear_prompt_guidance()
@@ -337,6 +354,8 @@ class RunMusaCliTests(unittest.TestCase):
                 "main_memory_off",
                 "--runtime-config",
                 "musa_single",
+                "--kernelbench-root",
+                str(self.eval_repo),
                 "--max-attempts",
                 "1",
                 "--no-isolation",
@@ -395,6 +414,8 @@ class RunMusaCliTests(unittest.TestCase):
                 "main_memory_off",
                 "--runtime-config",
                 "musa_single",
+                "--kernelbench-root",
+                str(self.eval_repo),
                 "--max-attempts",
                 "1",
                 "--no-isolation",
@@ -427,6 +448,8 @@ class RunMusaCliTests(unittest.TestCase):
                 "main_memory_longterm",
                 "--runtime-config",
                 "musa_single",
+                "--kernelbench-root",
+                str(self.eval_repo),
                 "--max-attempts",
                 "1",
                 "--no-isolation",
@@ -516,6 +539,215 @@ class RunMusaCliTests(unittest.TestCase):
         self.assertEqual(payload["run_meta"]["judge_commit"], None)
         self.assertTrue(payload["run_meta"]["judge"]["passed"])
 
+    def test_conflicting_explicit_eval_roots_fail_closed(self):
+        other = _write_eval_repo(self.root / "other_eval")
+        with self.assertRaises(SystemExit) as ctx:
+            main(
+                [
+                    "run-musa",
+                    "--task-dir",
+                    str(self.task_dir),
+                    "--output-dir",
+                    str(self.root / "out_conflict"),
+                    "--kernelbench-root",
+                    str(self.eval_repo),
+                    "--judge-repo",
+                    str(other),
+                ]
+            )
+        self.assertIn("same evaluation repo root", str(ctx.exception))
+
+    def test_kernelbench_root_only_is_the_single_eval_repo(self):
+        candidate = self.root / "candidate.py"
+        candidate.write_text(_problem_source("return x * 2.0"), encoding="utf-8")
+        output = self.root / "run_root_only"
+        saved = os.environ.pop("KERNELWEAVER_KERNELBENCH_ROOT", None)
+        try:
+            code = main(
+                [
+                    "run-musa",
+                    "--task-dir",
+                    str(self.task_dir),
+                    "--output-dir",
+                    str(output),
+                    "--candidate",
+                    str(candidate),
+                    "--kernelbench-root",
+                    str(self.eval_repo),
+                    "--no-isolation",
+                ]
+            )
+        finally:
+            if saved is not None:
+                os.environ["KERNELWEAVER_KERNELBENCH_ROOT"] = saved
+        self.assertEqual(code, 0)
+        self.assertEqual(os.environ.get("KERNELWEAVER_KERNELBENCH_ROOT"), saved)
+        meta = json.loads((output / "run.json").read_text(encoding="utf-8"))["run_meta"]
+        self.assertEqual(meta["eval_repo"], str(self.eval_repo.resolve()))
+        self.assertEqual(meta["eval_repo_source"], "--kernelbench-root")
+        self.assertEqual(meta["judge"]["eval_repo"], str(self.eval_repo.resolve()))
+
+    def test_run_musa_exports_the_resolved_root_to_the_evaluator(self):
+        candidate = self.root / "candidate.py"
+        candidate.write_text(_problem_source("return x * 2.0"), encoding="utf-8")
+        captured: dict[str, str | None] = {}
+        # ``stark.cli`` is the compatibility namespace that actually executes the
+        # CLI module; patch the evaluator class it imported, not the src copy.
+        original_evaluate = stark_cli.KernelBenchPaperEvaluator.evaluate
+
+        def fake_evaluate(self, task, code, config):
+            captured["root"] = os.environ.get("KERNELWEAVER_KERNELBENCH_ROOT")
+            return original_evaluate(self, task, code, config)
+
+        saved = os.environ.pop("KERNELWEAVER_KERNELBENCH_ROOT", None)
+        try:
+            with patch.object(stark_cli.KernelBenchPaperEvaluator, "evaluate", fake_evaluate):
+                code = main(
+                    [
+                        "run-musa",
+                        "--task-dir",
+                        str(self.task_dir),
+                        "--output-dir",
+                        str(self.root / "run_env_export"),
+                        "--candidate",
+                        str(candidate),
+                        "--kernelbench-root",
+                        str(self.eval_repo),
+                        "--no-isolation",
+                    ]
+                )
+        finally:
+            if saved is not None:
+                os.environ["KERNELWEAVER_KERNELBENCH_ROOT"] = saved
+        self.assertEqual(code, 0)
+        self.assertEqual(captured["root"], str(self.eval_repo.resolve()))
+        self.assertEqual(os.environ.get("KERNELWEAVER_KERNELBENCH_ROOT"), saved)
+
+    def test_run_musa_without_eval_repo_fails_closed(self):
+        candidate = self.root / "candidate.py"
+        candidate.write_text(_problem_source("return x * 2.0"), encoding="utf-8")
+        saved = os.environ.pop("KERNELWEAVER_KERNELBENCH_ROOT", None)
+        try:
+            with self.assertRaises(SystemExit) as ctx:
+                main(
+                    [
+                        "run-musa",
+                        "--task-dir",
+                        str(self.task_dir),
+                        "--output-dir",
+                        str(self.root / "out_none"),
+                        "--candidate",
+                        str(candidate),
+                    ]
+                )
+        finally:
+            if saved is not None:
+                os.environ["KERNELWEAVER_KERNELBENCH_ROOT"] = saved
+        self.assertIn("KernelBench", str(ctx.exception))
+
+    def test_judge_repo_must_be_the_musa_fork(self):
+        plain = self.root / "plain_judge_repo"
+        runner = plain / "musa_operator_eval" / "evaluator" / "run_task.py"
+        runner.parent.mkdir(parents=True)
+        runner.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+        with self.assertRaises(SystemExit) as ctx:
+            main(
+                [
+                    "run-musa",
+                    "--task-dir",
+                    str(self.task_dir),
+                    "--output-dir",
+                    str(self.root / "out_plain"),
+                    "--judge",
+                    "run_task",
+                    "--judge-repo",
+                    str(plain),
+                ]
+            )
+        self.assertIn("not a MUSA-aware KernelBench fork", str(ctx.exception))
+
+    def _strict_judge_args(self, fake_repo: Path, output: Path, extra: list[str] | None = None) -> list[str]:
+        candidate = self.root / "candidate_strict.py"
+        candidate.write_text(_problem_source("return x * 2.0"), encoding="utf-8")
+        args = [
+            "run-musa",
+            "--task-dir",
+            str(self.task_dir),
+            "--output-dir",
+            str(output),
+            "--candidate",
+            str(candidate),
+            "--judge",
+            "run_task",
+            "--judge-repo",
+            str(fake_repo),
+            "--no-isolation",
+        ]
+        if extra:
+            args.extend(extra)
+        return args
+
+    def test_strict_judge_pass_keeps_exit_zero(self):
+        fake_repo = MusaJudgeAdapterTests._fake_repo_for(self.root / "judge_strict_ok", passed=True)
+        output = self.root / "run_strict_ok"
+        code = main(self._strict_judge_args(fake_repo, output, ["--require-judge-pass"]))
+        self.assertEqual(code, 0)
+        payload = json.loads((output / "run.json").read_text(encoding="utf-8"))
+        self.assertTrue(payload["judge"]["passed"])
+
+    def test_strict_judge_failure_returns_two_after_saving(self):
+        fake_repo = MusaJudgeAdapterTests._fake_repo_for(self.root / "judge_strict_fail", passed=False)
+        output = self.root / "run_strict_fail"
+        code = main(self._strict_judge_args(fake_repo, output, ["--require-judge-pass"]))
+        self.assertEqual(code, 2)
+        payload = json.loads((output / "run.json").read_text(encoding="utf-8"))
+        self.assertFalse(payload["judge"]["passed"])
+        self.assertIn("returncode", payload["judge"])
+        self.assertIn("report_path", payload["judge"])
+        self.assertTrue((output / "best_code.py").is_file())
+
+    def test_default_exit_stays_zero_when_the_judge_fails(self):
+        fake_repo = MusaJudgeAdapterTests._fake_repo_for(self.root / "judge_default_fail", passed=False)
+        output = self.root / "run_default_fail"
+        code = main(self._strict_judge_args(fake_repo, output))
+        self.assertEqual(code, 0)
+        payload = json.loads((output / "run.json").read_text(encoding="utf-8"))
+        self.assertFalse(payload["judge"]["passed"])
+
+    def test_require_judge_pass_needs_the_run_task_judge(self):
+        with self.assertRaises(SystemExit) as ctx:
+            main(
+                [
+                    "run-musa",
+                    "--task-dir",
+                    str(self.task_dir),
+                    "--output-dir",
+                    str(self.root / "out_flag"),
+                    "--require-judge-pass",
+                ]
+            )
+        self.assertIn("requires --judge run_task", str(ctx.exception))
+
+    def test_require_judge_pass_rejects_static_only(self):
+        fake_repo = MusaJudgeAdapterTests._fake_repo_for(self.root / "judge_strict_static")
+        with self.assertRaises(SystemExit) as ctx:
+            main(
+                [
+                    "run-musa",
+                    "--task-dir",
+                    str(self.task_dir),
+                    "--output-dir",
+                    str(self.root / "out_flag_static"),
+                    "--judge",
+                    "run_task",
+                    "--judge-repo",
+                    str(fake_repo),
+                    "--judge-static-only",
+                    "--require-judge-pass",
+                ]
+            )
+        self.assertIn("judge-static-only", str(ctx.exception))
+
 
 class MusaJudgeAdapterTests(unittest.TestCase):
     def setUp(self):
@@ -529,9 +761,18 @@ class MusaJudgeAdapterTests(unittest.TestCase):
         return self._fake_repo_for(self.root / "musa_repo")
 
     @staticmethod
-    def _fake_repo_for(repo: Path) -> Path:
+    def _fake_repo_for(repo: Path, passed: bool = True) -> Path:
+        fork = repo / "src" / "kernelbench"
+        fork.mkdir(parents=True, exist_ok=True)
+        (fork / "__init__.py").write_text("", encoding="utf-8")
+        (fork / "gpu.py").write_text("def is_gpu_available():\n    return False\n", encoding="utf-8")
         runner = repo / "musa_operator_eval" / "evaluator" / "run_task.py"
         runner.parent.mkdir(parents=True)
+        report_line = (
+            "report = {'summary': {'passed_overall': "
+            + ("True" if passed else "False")
+            + ", 'exit_code': 0, 'cases': 2, 'passed': 2, 'failed': 0, 'skipped': 0}, 'cases': []}"
+        )
         runner.write_text(
             "\n".join(
                 [
@@ -546,7 +787,7 @@ class MusaJudgeAdapterTests(unittest.TestCase):
                     "p.add_argument('--backend')",
                     "p.add_argument('--static-only', action='store_true')",
                     "a = p.parse_args()",
-                    "report = {'summary': {'passed_overall': True, 'exit_code': 0, 'cases': 2, 'passed': 2, 'failed': 0, 'skipped': 0}, 'cases': []}",
+                    report_line,
                     "open(a.output, 'w').write(json.dumps(report))",
                 ]
             ),

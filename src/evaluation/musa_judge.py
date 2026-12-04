@@ -9,7 +9,9 @@ final candidate (``best_code.py``) and records enough provenance in the run:
 
 * judge path and sha256 of its bytes,
 * evaluation-repo git commit (and whether that tree was dirty),
-* the exact command, return code, timeout state and the parsed report.
+* the exact command, return code, timeout state and the parsed report,
+* a per-invocation output directory, so a report left by an earlier round can
+  never be mistaken for this round's result.
 
 This module only shells out; it never imports the evaluation repo, and it never
 writes inside it.
@@ -22,6 +24,7 @@ import json
 import shutil
 import subprocess
 import sys
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -159,7 +162,12 @@ def run_musa_judge(
 
     output_root = Path(output_dir).expanduser().resolve()
     output_root.mkdir(parents=True, exist_ok=True)
-    report_path = output_root / "run_task_report.json"
+    # ``output_dir`` may be reused across rounds. Every invocation therefore
+    # writes into its own subdirectory; reports from earlier rounds are left
+    # untouched on disk for audit but are never read back as this round's result.
+    invocation_dir = output_root / f"invocation-{uuid.uuid4().hex[:12]}"
+    invocation_dir.mkdir(parents=True, exist_ok=False)
+    report_path = invocation_dir / "run_task_report.json"
     build_dir = Path(config.build_dir).expanduser().resolve() if config.build_dir else output_root / "build"
 
     precision = config.precision or infer_precision(task_dir)
@@ -224,6 +232,16 @@ def run_musa_judge(
         report_error = "judge did not write a report file"
 
     summary = report.get("summary") if isinstance(report, dict) else None
+    # ``passed`` is bound to *this* invocation: the runner must exit 0, must not
+    # have timed out, must have produced a JSON-object report and that report
+    # must declare ``passed_overall`` as a literal True.
+    passed = bool(
+        returncode == 0
+        and not timed_out
+        and isinstance(report, dict)
+        and isinstance(summary, dict)
+        and summary.get("passed_overall") is True
+    )
     return {
         "kind": "run_task",
         **fingerprint,
@@ -233,10 +251,11 @@ def run_musa_judge(
         "build_dir": str(build_dir),
         "precision": precision,
         "static_only": bool(config.static_only),
+        "invocation_dir": str(invocation_dir),
         "command": command,
         "returncode": returncode,
         "timed_out": timed_out,
-        "passed": bool(isinstance(summary, dict) and summary.get("passed_overall")),
+        "passed": passed,
         "report_path": str(report_path) if report_path.is_file() else None,
         "report_sha256": sha256_file(report_path),
         "report_error": report_error,

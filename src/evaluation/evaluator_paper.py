@@ -2,10 +2,10 @@ from __future__ import annotations
 
 """KernelBench evaluator aligned with the official open-source helpers."""
 
+import ast
 import inspect
 import multiprocessing
 import os
-import re
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -22,30 +22,162 @@ from .base import PRIMARY_REFERENCE, REFERENCE_MODES, Evaluator, _build_speedups
 
 
 def _load_official_kernelbench_symbols(task: TaskSpec | None = None) -> tuple[Callable[..., Any], Callable[..., Any]]:
-    try:
-        from kernelbench.eval import eval_kernel_against_ref
-        from kernelbench.timing import measure_ref_program_time
-        return eval_kernel_against_ref, measure_ref_program_time
-    except ModuleNotFoundError:
-        _ensure_kernelbench_on_sys_path(task)
-        from kernelbench.eval import eval_kernel_against_ref
-        from kernelbench.timing import measure_ref_program_time
-        return eval_kernel_against_ref, measure_ref_program_time
+    expected_root = musa_runtime.configured_evaluation_repo_root()
+    if expected_root is None:
+        try:
+            return _import_official_symbols()
+        except ModuleNotFoundError:
+            _ensure_kernelbench_on_sys_path(task)
+            return _import_official_symbols()
+    # ``run-musa`` resolved one evaluation repo and exported it: the symbols
+    # must come from that checkout, not from an installed CPU/CUDA package.
+    _ensure_kernelbench_on_sys_path(task)
+    import kernelbench
+
+    musa_runtime.require_import_from_root(kernelbench, expected_root)
+    return _import_official_symbols()
+
+
+def _import_official_symbols() -> tuple[Callable[..., Any], Callable[..., Any]]:
+    from kernelbench.eval import eval_kernel_against_ref
+    from kernelbench.timing import measure_ref_program_time
+
+    return eval_kernel_against_ref, measure_ref_program_time
 
 
 def _ensure_kernelbench_on_sys_path(task: TaskSpec | None = None) -> None:
-    for candidate in musa_runtime.source_root_candidates(task):
+    # ``sys.path.insert(0, ...)`` in reverse keeps the first candidate first,
+    # so the exported evaluation repo wins over task-local directories.
+    for candidate in reversed(musa_runtime.source_root_candidates(task)):
         candidate_str = str(candidate)
         if candidate.exists() and candidate_str not in sys.path:
             sys.path.insert(0, candidate_str)
 
 
-_B_TIER_TRACE_CALL = re.compile(
-    r"_stark_dispatch_trace\(\s*['\"](fused_library|library_composition|custom_fallback)['\"]"
-)
-_B_TIER_TRACE_PATHS = re.compile(
-    r"['\"](fused_library|library_composition|custom_fallback)['\"]"
-)
+_B_TIER_TRACE_NAME = "_stark_dispatch_trace"
+_B_TIER_TRACE_PATH_KEYS = ("selected_path", "path")
+
+
+def _trace_path_choices(node: ast.AST) -> set[str] | None:
+    """Literal path values an argument may take, or None when unknown.
+
+    A conditional expression with a constant test only reaches one branch
+    (``'custom_fallback' if False else 'fused_library'`` records
+    ``'fused_library'``): the dead branch must not contribute literals.  With an
+    unknown test both branches remain possible, so their literals are merged
+    and an unexpected literal is still a valid early rejection.  Anything else
+    (a variable, a call, an attribute) is ``None``: the value cannot be proven
+    statically and must not be guessed.
+    """
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return {node.value}
+    if isinstance(node, ast.IfExp):
+        truth = _constant_truth(node.test)
+        if truth is True:
+            return _trace_path_choices(node.body)
+        if truth is False:
+            return _trace_path_choices(node.orelse)
+        choices: set[str] = set()
+        for branch in (node.body, node.orelse):
+            found = _trace_path_choices(branch)
+            if found:
+                choices |= found
+        return choices or None
+    return None
+
+
+def _trace_call_argument(call: ast.Call) -> ast.AST | None:
+    if call.args:
+        return call.args[0]
+    for keyword in call.keywords:
+        if keyword.arg in _B_TIER_TRACE_PATH_KEYS:
+            return keyword.value
+    return None
+
+
+def _is_trace_call(node: ast.AST) -> bool:
+    if isinstance(node, ast.Name):
+        return node.id == _B_TIER_TRACE_NAME
+    if isinstance(node, ast.Attribute):
+        return node.attr == _B_TIER_TRACE_NAME
+    return False
+
+
+def _constant_truth(node: ast.AST) -> bool | None:
+    if isinstance(node, ast.Constant):
+        try:
+            return bool(node.value)
+        except Exception:  # noqa: BLE001 - an exotic constant is simply unknown
+            return None
+    return None
+
+
+class _ForwardTraceCollector(ast.NodeVisitor):
+    """Collect direct ``_stark_dispatch_trace`` calls inside one ``forward`` body.
+
+    Comments and strings are not statements; nested functions, classes and
+    lambdas do not run at the call site; and constant-false branches
+    (``if False:``, ``while False:``) are dead code.  Calls whose path value the
+    AST cannot resolve are kept as "unknown" and never turned into a rejection.
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[set[str] | None] = []
+
+    def collect(self, body: list[ast.stmt]) -> list[set[str] | None]:
+        self._visit_body(body)
+        return self.calls
+
+    def _visit_body(self, body: list[ast.stmt]) -> None:
+        for statement in body:
+            self.visit(statement)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        if not _is_trace_call(node.func):
+            self.generic_visit(node)
+            return
+        argument = _trace_call_argument(node)
+        if argument is None:
+            return
+        self.calls.append(_trace_path_choices(argument))
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        return
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        return
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        return
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        return
+
+    def visit_If(self, node: ast.If) -> None:
+        truth = _constant_truth(node.test)
+        if truth is True:
+            self._visit_body(node.body)
+        elif truth is False:
+            self._visit_body(node.orelse)
+        else:
+            self._visit_body(node.body)
+            self._visit_body(node.orelse)
+
+    def visit_While(self, node: ast.While) -> None:
+        truth = _constant_truth(node.test)
+        if truth is False:
+            self._visit_body(node.orelse)
+        else:
+            self.generic_visit(node)
+
+
+def _model_new_forward(tree: ast.AST) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "ModelNew":
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name == "forward":
+                    return item
+    return None
 
 
 def _musa_b_tier_trace_error(task: TaskSpec, code: str, backend: str) -> str | None:
@@ -57,30 +189,31 @@ def _musa_b_tier_trace_error(task: TaskSpec, code: str, backend: str) -> str | N
     and never entered the debug loop.  This static gate makes the contract
     fail-fast so the debug agent can repair the candidate inside the same run.
 
-    Since R3B the gate also compares the recorded paths against the task
-    package's ``public_cases.json`` expectations.  KW ragged/paged_kv candidates
-    were numerically correct but recorded ``library_composition`` while every
-    public case expects ``fused_library``; the judge rejected them and the search
-    never saw the mismatch.  Checking the literal here gives the debug loop the
-    judge's expected value instead of a generic "missing trace" error.
+    The check is an AST walk, not a text scan: only a direct
+    ``_stark_dispatch_trace(...)`` call inside ``ModelNew.forward`` that is not
+    in a constant-false branch counts.  Literal paths outside the task's
+    ``public_cases.json`` expectations are rejected early; a variable path
+    cannot be proven statically and is deferred to the official judge.  This is
+    a search-time fail-fast hint, never B-tier pass evidence.
     """
     if not is_musa_backend(backend):
         return None
     tags = {str(tag).lower() for tag in (getattr(task, "tags", []) or [])}
     if "b_library" not in tags:
         return None
-    recorded: list[str] = []
-    trace_lines: list[str] = []
-    for line in code.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if "_stark_dispatch_trace" in stripped:
-            trace_lines.append(stripped)
-            recorded.extend(_B_TIER_TRACE_PATHS.findall(stripped))
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        # The compile stage owns syntax errors; an unparsable candidate cannot
+        # be judged by this gate and must not be rejected on a guess.
+        return None
+    forward = _model_new_forward(tree)
+    if forward is None:
+        return None
+    calls = _ForwardTraceCollector().collect(forward.body)
     contract = getattr(task, "musa_contract", None)
     expected = tuple(getattr(contract, "expected_paths", ()) or ())
-    if not trace_lines or not recorded:
+    if not calls:
         expected_hint = (
             f" The public cases of this task expect selected_path {sorted(expected)}." if expected else ""
         )
@@ -90,8 +223,12 @@ def _musa_b_tier_trace_error(task: TaskSpec, code: str, backend: str) -> str | N
             "library_composition / custom_fallback; the public B-tier cases here expect fused_library. "
             "Replace the scaffold PLACEHOLDER comment with that call inside forward." + expected_hint
         )
-    if expected:
-        unexpected = sorted({path for path in recorded if path not in expected})
+    recorded: set[str] = set()
+    for choices in calls:
+        if choices:
+            recorded |= choices
+    if expected and recorded:
+        unexpected = sorted(recorded - set(expected))
         if unexpected:
             return (
                 "static_audit_errors: b_tier_dispatch_trace_path_mismatch: candidate records "

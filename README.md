@@ -3,6 +3,10 @@
 PyramidKernel GPU kernel optimization with task-local tree memory, persistent
 cross-task experience, and a frozen public-source Wiki.
 
+This is the MUSA port branch (`musa-port`) of the upstream
+[KernelWeaver](https://github.com/yijiaduan111/KernelWeaver) project (MIT); the
+upstream history, attribution and license are preserved.
+
 This branch packages the memory + Wiki implementation. API credentials, model
 weights, historical winning kernels, experimental RSI code and machine-specific
 run artifacts are not included. The main search profile is `memory_wiki_sm86`.
@@ -13,6 +17,10 @@ run artifacts are not included. The main search profile is `memory_wiki_sm86`.
 - A PyTorch installation compatible with your GPU and driver for real benchmarks.
 - A CUDA toolkit and C++ compiler for generated CUDA extensions.
 - Access to a model/API of your choice, or separately downloaded local weights.
+- MUSA (`torch_musa`) runs instead need a target-machine-verified
+  torch + torch_musa + MUSA SDK stack and an external MUSA-aware evaluation
+  checkout; a CUDA toolkit is not required for them. See
+  [docs/MUSA_SETUP.md](docs/MUSA_SETUP.md).
 
 The public hardware Wiki currently targets CUDA SM86 (for example, RTX A6000).
 Use `main_memory_longterm` on other architectures until a suitable corpus is
@@ -21,13 +29,20 @@ provided and validated. Other backend interfaces do not imply tested NPU support
 ## Installation
 
 ```bash
-git clone --branch feature/memory-wiki --recurse-submodules https://github.com/yijiaduan111/KernelWeaver.git
-cd KernelWeaver
+git clone --branch musa-port --recurse-submodules https://github.com/fqh220318/KernelWeaver_MUSA.git
+cd KernelWeaver_MUSA
 python -m pip install -e ".[benchmark,test]"
 git -C KernelBench apply --check ../patches/kernelbench-compat.patch
 git -C KernelBench apply ../patches/kernelbench-compat.patch
 cp .env.example .env
 ```
+
+The `benchmark` extra above targets CUDA and pins `torch>=2.7`. **On a MUSA
+machine do not install it**: install the torch + torch_musa pair verified on
+that machine first (do not let pip upgrade it), then run
+`python -m pip install -e ".[musa,test]"`; the `musa` extra deliberately has no
+torch dependency. Full steps and the evaluation-repo contract are in
+[docs/MUSA_SETUP.md](docs/MUSA_SETUP.md).
 
 Install a suitable PyTorch build first if your driver requires a particular
 version. Configure your own key, endpoint and model in `.env`. Never commit it.
@@ -39,6 +54,43 @@ The [compatibility patch](patches/README.md) preserves index/mask dtypes and
 provides opt-in bounded-memory correctness checking without relaxed tolerances.
 If downloading a source ZIP, clone KernelBench into `KernelBench/`, check out
 that commit, and apply the same patch. A ZIP does not include Git submodules.
+The in-repo `KernelBench/` gitlink is the CUDA upstream fixed point and is not
+used by `run-musa`.
+
+## MUSA (`torch_musa`)
+
+A MUSA run needs an external MUSA-aware evaluation checkout (for example a
+`MUSA_Operator_Compliance` clone) that provides:
+
+- `src/kernelbench/gpu.py` — the MUSA platform abstraction, and
+- `musa_operator_eval/evaluator/run_task.py` — the official judge, required by
+  `--judge run_task`.
+
+Pass that checkout with `--kernelbench-root` (or `KERNELWEAVER_KERNELBENCH_ROOT`).
+One resolved root is used for the builtin evaluator, the official judge and the
+recorded `run_meta.eval_repo`; `--kernelbench-root` and `--judge-repo` may be
+combined only when they name the same directory. A missing fork entry point, a
+conflicting pair of roots, the in-repo CUDA `KernelBench/` gitlink and an
+installed CPU/CUDA `kernelbench` package all fail closed instead of being
+silently used.
+
+```bash
+KERNELWEAVER_KERNELBENCH_ROOT=/path/to/MUSA_Operator_Compliance \
+python stark_cli.py run-musa --task-dir <task-package> \
+  --kernelbench-root /path/to/MUSA_Operator_Compliance \
+  --judge run_task --output-dir runs/musa_smoke
+```
+
+`run-musa` exits 0 when the command completed and the run record was saved; use
+the `judge.passed` field in `run.json` to gate automation, or pass
+`--require-judge-pass` together with `--judge run_task` to exit 2 unless this
+run's official judge passed (the run record and judge evidence are written
+first). Combining the flag with `--judge-static-only` is rejected because a
+static-only pass is not a hardware or full-correctness pass. See
+[docs/MUSA_SETUP.md](docs/MUSA_SETUP.md).
+
+CPU/unit tests are not MUSA hardware validation; see the evidence boundary in
+[docs/MUSA_SETUP.md](docs/MUSA_SETUP.md).
 
 ## CPU smoke test
 

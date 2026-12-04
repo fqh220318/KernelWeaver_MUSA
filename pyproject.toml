@@ -20,12 +20,16 @@ dependencies = ["PyYAML>=6.0"]
 
 [project.optional-dependencies]
 benchmark = ["torch>=2.7", "numpy>=1.24", "requests>=2.31", "pydantic>=2", "python-dotenv>=1", "tqdm>=4", "packaging>=23", "ninja>=1.11"]
+# MUSA runs use a torch/torch_musa pair installed and verified on the target
+# machine first (see docs/MUSA_SETUP.md); this extra must never pull or pin torch.
+musa = ["numpy>=1.24", "requests>=2.31", "pydantic>=2", "python-dotenv>=1", "tqdm>=4", "packaging>=23", "ninja>=1.11"]
 local = ["transformers>=4.45", "accelerate>=0.30"]
 test = ["pytest>=7"]
 
 [project.urls]
-Repository = "https://github.com/yijiaduan111/KernelWeaver"
-Issues = "https://github.com/yijiaduan111/KernelWeaver/issues"
+Repository = "https://github.com/fqh220318/KernelWeaver_MUSA"
+Issues = "https://github.com/fqh220318/KernelWeaver_MUSA/issues"
+Upstream = "https://github.com/yijiaduan111/KernelWeaver"
 
 [project.scripts]
 stark = "stark.cli:main"

@@ -6,5 +6,10 @@ dependencies:
   - pip
   - pip:
       - PyYAML>=6.0
-# Install a PyTorch build compatible with your GPU/driver separately.
-# Then run: python -m pip install -e ".[benchmark,test]"
+# CUDA: install a PyTorch build compatible with your GPU/driver separately,
+# then run: python -m pip install -e ".[benchmark,test]"
+# MUSA (torch_musa): install the target-machine-verified torch + torch_musa +
+# MUSA SDK first (see docs/MUSA_SETUP.md), then run:
+#   python -m pip install -e ".[musa,test]"
+# The MUSA extra intentionally does not depend on torch: the `benchmark`
+# extra pins torch>=2.7 and would upgrade the paired torch_musa stack.

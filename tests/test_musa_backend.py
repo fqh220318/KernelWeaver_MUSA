@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,6 +22,7 @@ from src.evaluation import musa_runtime
 from src.evaluation.evaluator_paper import (
     KernelBenchPaperEvaluator,
     _accepts_keyword,
+    _load_official_kernelbench_symbols,
     _paper_exception_stage,
     _paper_failure_from_metadata,
     _static_audit_enabled,
@@ -356,6 +358,145 @@ class MusaEvaluatorUnitTests(unittest.TestCase):
         # helper module on a CPU-only host must stay side-effect free.
         self.assertEqual(musa_runtime.MUSA_DEVICE_TYPE, "musa")
         self.assertEqual(musa_runtime.DEFAULT_MUSA_DEVICE, "musa:0")
+
+
+def _make_musa_fork(root: Path) -> Path:
+    """Minimal MUSA-aware KernelBench checkout for the resolver/import tests."""
+    package = root / "src" / "kernelbench"
+    package.mkdir(parents=True, exist_ok=True)
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "gpu.py").write_text("def is_gpu_available():\n    return False\n", encoding="utf-8")
+    (package / "eval.py").write_text("def eval_kernel_against_ref(**kwargs):\n    return None\n", encoding="utf-8")
+    (package / "timing.py").write_text("def measure_ref_program_time(**kwargs):\n    return 0.0\n", encoding="utf-8")
+    return root
+
+
+def _purge_kernelbench() -> None:
+    for name in [name for name in sys.modules if name == "kernelbench" or name.startswith("kernelbench.")]:
+        del sys.modules[name]
+
+
+class EvaluationRepoResolutionTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.eval_repo = _make_musa_fork(self.root / "musa_eval")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_explicit_root_selects_the_musa_fork(self):
+        resolved = musa_runtime.resolve_evaluation_repo(kernelbench_root=str(self.eval_repo))
+        self.assertEqual(resolved.root, self.eval_repo.resolve())
+        self.assertEqual(resolved.source, "--kernelbench-root")
+        self.assertIsNone(resolved.judge_runner)
+
+    def test_conflicting_explicit_roots_are_rejected(self):
+        other = _make_musa_fork(self.root / "other_eval")
+        with self.assertRaises(musa_runtime.MusaEvaluationRepoError) as ctx:
+            musa_runtime.resolve_evaluation_repo(kernelbench_root=str(self.eval_repo), judge_repo=str(other))
+        self.assertIn("same evaluation repo root", str(ctx.exception))
+
+    def test_agreeing_explicit_roots_are_normalized(self):
+        resolved = musa_runtime.resolve_evaluation_repo(
+            kernelbench_root=str(self.eval_repo) + "/.",
+            judge_repo=str(self.eval_repo),
+        )
+        self.assertEqual(resolved.root, self.eval_repo.resolve())
+
+    def test_env_then_runtime_precedence(self):
+        env_repo = _make_musa_fork(self.root / "env_eval")
+        runtime_repo = _make_musa_fork(self.root / "runtime_eval")
+        resolved = musa_runtime.resolve_evaluation_repo(env_root=str(env_repo), runtime_root=str(runtime_repo))
+        self.assertEqual(resolved.root, env_repo.resolve())
+        self.assertEqual(resolved.source, "KERNELWEAVER_KERNELBENCH_ROOT")
+        fallback = musa_runtime.resolve_evaluation_repo(runtime_root=str(runtime_repo))
+        self.assertEqual(fallback.root, runtime_repo.resolve())
+        self.assertEqual(fallback.source, "runtime config")
+
+    def test_explicit_root_beats_env(self):
+        env_repo = _make_musa_fork(self.root / "env_eval")
+        resolved = musa_runtime.resolve_evaluation_repo(kernelbench_root=str(self.eval_repo), env_root=str(env_repo))
+        self.assertEqual(resolved.root, self.eval_repo.resolve())
+
+    def test_missing_gpu_entry_fails_closed(self):
+        plain = self.root / "plain"
+        (plain / "src" / "kernelbench").mkdir(parents=True)
+        (plain / "src" / "kernelbench" / "__init__.py").write_text("", encoding="utf-8")
+        with self.assertRaises(musa_runtime.MusaEvaluationRepoError) as ctx:
+            musa_runtime.resolve_evaluation_repo(kernelbench_root=str(plain))
+        self.assertIn("src/kernelbench/gpu.py", str(ctx.exception))
+
+    def test_in_repo_cuda_gitlink_is_rejected(self):
+        gitlink = Path(musa_runtime.__file__).resolve().parents[2] / "KernelBench"
+        with self.assertRaises(musa_runtime.MusaEvaluationRepoError) as ctx:
+            musa_runtime.resolve_evaluation_repo(kernelbench_root=str(gitlink))
+        self.assertIn("in-repo KernelBench gitlink", str(ctx.exception))
+
+    def test_judge_runner_is_required_only_for_run_task(self):
+        with self.assertRaises(musa_runtime.MusaEvaluationRepoError) as ctx:
+            musa_runtime.resolve_evaluation_repo(kernelbench_root=str(self.eval_repo), require_judge_runner=True)
+        self.assertIn("run_task.py", str(ctx.exception))
+        runner = self.eval_repo / "musa_operator_eval" / "evaluator" / "run_task.py"
+        runner.parent.mkdir(parents=True)
+        runner.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+        resolved = musa_runtime.resolve_evaluation_repo(kernelbench_root=str(self.eval_repo), require_judge_runner=True)
+        self.assertEqual(resolved.judge_runner, runner.resolve())
+
+    def test_configured_root_reads_the_exported_env(self):
+        with patch.dict(os.environ, {musa_runtime.EVALUATION_REPO_ENV: str(self.eval_repo)}):
+            self.assertEqual(musa_runtime.configured_evaluation_repo_root(), self.eval_repo.resolve())
+
+
+class KernelbenchImportOriginTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.repo_a = _make_musa_fork(self.root / "repo_a")
+        self.repo_b = _make_musa_fork(self.root / "repo_b")
+        self._saved_env = os.environ.get(musa_runtime.EVALUATION_REPO_ENV)
+        _purge_kernelbench()
+
+    def tearDown(self):
+        _purge_kernelbench()
+        for repo in (self.repo_a, self.repo_b):
+            for entry in (str(repo / "src"), str(repo)):
+                while entry in sys.path:
+                    sys.path.remove(entry)
+        if self._saved_env is None:
+            os.environ.pop(musa_runtime.EVALUATION_REPO_ENV, None)
+        else:
+            os.environ[musa_runtime.EVALUATION_REPO_ENV] = self._saved_env
+        self._tmp.cleanup()
+
+    def test_symbols_import_from_the_exported_repo(self):
+        with patch.dict(os.environ, {musa_runtime.EVALUATION_REPO_ENV: str(self.repo_a)}):
+            symbols = _load_official_kernelbench_symbols(None)
+            import kernelbench
+
+            origin = Path(kernelbench.__file__).resolve()
+        self.assertEqual(len(symbols), 2)
+        self.assertTrue(origin.is_relative_to(self.repo_a.resolve()))
+
+    def test_foreign_kernelbench_is_rejected(self):
+        sys.path.insert(0, str(self.repo_b / "src"))
+        import kernelbench
+
+        sys.path.remove(str(self.repo_b / "src"))
+        self.assertTrue(Path(kernelbench.__file__).resolve().is_relative_to(self.repo_b.resolve()))
+        with patch.dict(os.environ, {musa_runtime.EVALUATION_REPO_ENV: str(self.repo_a)}):
+            with self.assertRaises(musa_runtime.MusaEnvironmentError) as ctx:
+                _load_official_kernelbench_symbols(None)
+        self.assertIn("outside the configured evaluation repo", str(ctx.exception))
+
+    def test_kernelbench_gpu_module_rejects_a_foreign_import(self):
+        sys.path.insert(0, str(self.repo_b / "src"))
+        import kernelbench  # noqa: F401
+
+        sys.path.remove(str(self.repo_b / "src"))
+        with patch.dict(os.environ, {musa_runtime.EVALUATION_REPO_ENV: str(self.repo_a)}):
+            with self.assertRaises(musa_runtime.MusaEnvironmentError):
+                musa_runtime.kernelbench_gpu_module()
 
 
 if __name__ == "__main__":
