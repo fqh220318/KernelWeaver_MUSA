@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +67,13 @@ from .evaluation import (
     verify_kernelbench_run,
 )
 from .evaluation import musa_runtime
+from .deliberation.runner import MultiModelDeliberationRunner
+from .deliberation.schema import strategy_portfolio_to_dict
+from .phases import run_two_phase
+from .evaluation import kb_musa_workflow
+from .evaluation.kb_musa_candidate import KbMusaCandidateError
+from .evaluation.kb_musa_judge import KbMusaJudgeError
+from .evaluation.kb_musa_source import KbMusaSourceError
 from .experiment import (
     aggregate_batch_rows,
     batch_output_dir_name,
@@ -137,6 +145,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
     run_musa = subparsers.add_parser("run-musa", help="Run one MUSA operator task package.")
     _add_musa_run_arguments(run_musa)
+
+    run_kb_musa = subparsers.add_parser(
+        "run-kb-musa",
+        help="Run one explicitly bound KB-MUSA task through the official candidate judge.",
+    )
+    _add_kb_musa_run_arguments(run_kb_musa)
 
     run_kernelbench_batch = subparsers.add_parser("run-kernelbench-batch", help="Run a task manifest.")
     run_kernelbench_batch.add_argument("--manifest", default=None, help="Path to a YAML or JSON manifest file.")
@@ -261,9 +275,130 @@ def _add_musa_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--judge-build-dir", default=None)
     parser.add_argument("--judge-precision", default=None, choices=("fp16", "bf16", "fp32"))
     parser.add_argument("--judge-static-only", action="store_true")
+    parser.add_argument(
+        "--require-judge-pass",
+        action="store_true",
+        help=(
+            "Return 2 unless this run's official judge passed. Requires --judge run_task; "
+            "the run record and judge evidence are saved before the non-zero exit."
+        ),
+    )
     parser.add_argument("--judge-timeout", type=int, default=1800)
     parser.add_argument("--price-input", type=float, default=None, help="CNY per 1M prompt tokens (ledger estimate).")
     parser.add_argument("--price-output", type=float, default=None, help="CNY per 1M completion tokens (ledger estimate).")
+    parser.add_argument("--verbose", action="store_true")
+
+
+def _add_kb_musa_run_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--kb-root",
+        required=True,
+        help="Explicit colleague KernelBench-MUSA checkout root (absolute path).",
+    )
+    parser.add_argument(
+        "--reference-audit-manifest",
+        required=True,
+        help="Explicit external reference-audit manifest.json (absolute path).",
+    )
+    parser.add_argument("--expected-kb-commit", required=True)
+    parser.add_argument("--expected-audit-sha256", required=True)
+    parser.add_argument("--level", type=int, required=True)
+    parser.add_argument("--problem-id", type=int, required=True)
+    parser.add_argument("--output-dir", required=True)
+    parser.add_argument(
+        "--cache-root",
+        required=True,
+        help="Official-judge build cache root; must be separate from output and outside KB.",
+    )
+    parser.add_argument(
+        "--judge-python",
+        required=True,
+        help="Python executable used by the official KB-MUSA judge subprocess (absolute path).",
+    )
+    parser.add_argument("--expected-runner-sha256", required=True)
+    parser.add_argument("--expected-candidate-eval-sha256", required=True)
+    parser.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=1800.0,
+        help="Outer official-judge subprocess timeout; must cover compile + worker timeouts.",
+    )
+    parser.add_argument("--compile-timeout-seconds", type=float, default=900.0)
+    parser.add_argument("--worker-timeout-seconds", type=float, default=300.0)
+    parser.add_argument(
+        "--judge-settings-profile",
+        choices=tuple(sorted(kb_musa_workflow.KB_MUSA_JUDGE_SETTINGS_PROFILES)),
+        default=None,
+        help=(
+            "Bounded official-CLI trial-settings profile: official_default "
+            "(2/2/5/2/0/0.001/0.001/false) or smoke (1/1/3/1/7/0.001/0.001/false)."
+        ),
+    )
+    parser.add_argument("--input-trials", type=int, default=None)
+    parser.add_argument("--warmup", type=int, default=None)
+    parser.add_argument("--repeats", type=int, default=None)
+    parser.add_argument("--max-jobs", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--atol", type=float, default=None)
+    parser.add_argument("--rtol", type=float, default=None)
+    parser.add_argument(
+        "--boundary-cases",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Run the official task-specific finite edge inputs before timing.",
+    )
+    parser.add_argument(
+        "--device-binding-file",
+        default=None,
+        help=(
+            "Optional absolute-path JSON device-identity claim. It is recorded "
+            "only as external_claim_unverified and never upgrades hardware_pending. "
+            "Must be paired with --expected-device-binding-sha256."
+        ),
+    )
+    parser.add_argument(
+        "--expected-device-binding-sha256",
+        default=None,
+        help="Exact SHA-256 of --device-binding-file (both flags are required together).",
+    )
+    parser.add_argument(
+        "--candidate",
+        default=None,
+        help="Direct no-LLM candidate: evaluate this Python file once instead of running the workflow.",
+    )
+    parser.add_argument(
+        "--experiment",
+        "--run-profile",
+        dest="run_profile",
+        default="quick",
+        choices=EXPERIMENT_CHOICES,
+    )
+    parser.add_argument("--workflow", default=None, choices=WORKFLOW_CHOICES)
+    parser.add_argument(
+        "--search-config",
+        "--search-profile",
+        dest="search_profile",
+        default=None,
+        choices=SEARCH_CHOICES,
+    )
+    parser.add_argument(
+        "--route-config",
+        "--agent-provider-profile",
+        dest="agent_provider_profile",
+        default=None,
+        choices=ROUTE_CHOICES,
+    )
+    parser.add_argument("--max-attempts", type=int, default=None)
+    parser.add_argument("--provider", default=None, choices=PROVIDER_CHOICES)
+    _add_provider_routing_arguments(parser)
+    parser.add_argument("--env-file", default=None)
+    parser.add_argument("--deliberation", action="store_true",
+                        help="Run opt-in three-model strategy proposal and review before search.")
+    parser.add_argument("--deliberation-models", default="gpt-6-astra,claude-opus-5,deepseek-v4-pro",
+                        help="Comma-separated model IDs on the configured OpenAI-compatible relay.")
+    parser.add_argument("--phase-two-split-attempts", type=int, default=None,
+                        help="Reroot phase 2 on a validated phase-1 candidate after this many attempts.")
     parser.add_argument("--verbose", action="store_true")
 
 
@@ -346,11 +481,34 @@ def _resolve_env_file(args: argparse.Namespace, run_name: str) -> str:
     return str(runtime_settings.get("env_file", path_setting("env_file")))
 
 
+def _runtime_kernelbench_root(args: argparse.Namespace, run_name: str) -> str:
+    runtime_settings = _resolve_runtime_settings(args, run_name)
+    return str(runtime_settings.get("kernelbench_root", path_setting("kernelbench_root")))
+
+
 def _resolve_kernelbench_root(args: argparse.Namespace, run_name: str) -> str:
     if getattr(args, "kernelbench_root", None):
         return str(args.kernelbench_root)
-    runtime_settings = _resolve_runtime_settings(args, run_name)
-    return str(runtime_settings.get("kernelbench_root", path_setting("kernelbench_root")))
+    return _runtime_kernelbench_root(args, run_name)
+
+
+def _resolve_musa_evaluation_repo(
+    args: argparse.Namespace,
+    run_name: str,
+    *,
+    require_judge_runner: bool,
+) -> musa_runtime.EvaluationRepo:
+    """Resolve the one evaluation repo shared by evaluator, judge and metadata."""
+    try:
+        return musa_runtime.resolve_evaluation_repo(
+            kernelbench_root=getattr(args, "kernelbench_root", None),
+            judge_repo=getattr(args, "judge_repo", None),
+            env_root=os.environ.get(musa_runtime.EVALUATION_REPO_ENV),
+            runtime_root=_runtime_kernelbench_root(args, run_name),
+            require_judge_runner=require_judge_runner,
+        )
+    except musa_runtime.MusaEvaluationRepoError as exc:
+        raise SystemExit(f"run-musa: {exc}") from exc
 
 
 def _resolve_manifest_path(args: argparse.Namespace, run_name: str) -> Path:
@@ -458,6 +616,23 @@ def _build_provider(args: argparse.Namespace, run_name: str):
         code_provider=instances[routing["code_provider"]],
         debug_provider=instances[routing["debug_provider"]],
         search_provider=instances[routing["search_provider"]],
+    )
+
+
+def _build_musa_deliberation_runner(provider, args: argparse.Namespace) -> MultiModelDeliberationRunner:
+    """Use the already resolved relay credentials, with explicit model IDs."""
+    source = getattr(provider, "plan_provider", provider)
+    if not isinstance(source, OpenAICompatibleProvider):
+        raise ValueError("deliberation requires an OpenAI-compatible plan provider")
+    models = [model.strip() for model in str(args.deliberation_models).split(",")]
+    if len(models) != 3 or any(not model for model in models) or len(set(models)) != 3:
+        raise ValueError("--deliberation-models requires exactly three distinct model IDs")
+    providers = {model: source.with_overrides(model=model) for model in models}
+    return MultiModelDeliberationRunner(
+        providers,
+        max_strategies=6,
+        strategies_per_model=2,
+        phase_timeout_seconds=None,
     )
 
 
@@ -625,6 +800,20 @@ def _run_musa(args: argparse.Namespace) -> int:
     a KernelBench-shaped ``run.json`` plus the MUSA provenance block.
     """
     run_name = _resolve_run_name(args)
+    judge_mode = str(getattr(args, "judge", "builtin"))
+    require_judge_pass = bool(getattr(args, "require_judge_pass", False))
+    if require_judge_pass and judge_mode != "run_task":
+        raise SystemExit("run-musa: --require-judge-pass requires --judge run_task")
+    if require_judge_pass and bool(getattr(args, "judge_static_only", False)):
+        raise SystemExit(
+            "run-musa: --require-judge-pass cannot be combined with --judge-static-only; "
+            "a static-only judge pass is not a hardware or full-correctness pass"
+        )
+    eval_repo = _resolve_musa_evaluation_repo(
+        args,
+        run_name,
+        require_judge_runner=judge_mode == "run_task",
+    )
     config = _build_config(args, run_name)
     config.device = str(getattr(args, "device", None) or config.device or "musa:0")
     config.kernelbench_static_check = str(getattr(args, "static_check", "on")) == "on"
@@ -671,6 +860,10 @@ def _run_musa(args: argparse.Namespace) -> int:
     started_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
     provider = None
     direct_candidate = getattr(args, "candidate", None)
+    # The evaluator (and its spawned worker) import ``kernelbench`` from this
+    # one checkout; the previous value is restored in the ``finally`` below.
+    previous_eval_repo_env = os.environ.get(musa_runtime.EVALUATION_REPO_ENV)
+    os.environ[musa_runtime.EVALUATION_REPO_ENV] = str(eval_repo.root)
     try:
         if direct_candidate:
             candidate_code = Path(str(direct_candidate)).read_text(encoding="utf-8")
@@ -696,12 +889,13 @@ def _run_musa(args: argparse.Namespace) -> int:
             started_at,
             tokens,
             cost_log_path,
+            eval_repo=eval_repo,
             result=result,
         )
         run_path = save_run(result, args.output_dir, run_meta=run_meta)
         judge_payload = None
         if str(getattr(args, "judge", "builtin")) == "run_task":
-            judge_config = _build_judge_config(args)
+            judge_config = _build_judge_config(args, eval_repo)
             judge_payload = run_musa_judge(
                 judge_config,
                 output_dir / "best_code.py",
@@ -709,6 +903,13 @@ def _run_musa(args: argparse.Namespace) -> int:
             )
             attach_judge_to_run(run_path, judge_payload)
         _print_musa_run(result, run_path, run_meta, judge_payload)
+        # Default exploration semantics stay 0 ("command completed, record
+        # saved").  ``--require-judge-pass`` opts into a strict automation exit
+        # code after the run.json / best_code.py / judge evidence are on disk.
+        if require_judge_pass and not (
+            isinstance(judge_payload, dict) and judge_payload.get("passed") is True
+        ):
+            return 2
         return 0
     finally:
         if provider is not None:
@@ -722,7 +923,263 @@ def _run_musa(args: argparse.Namespace) -> int:
             os.environ.pop("STARK_PAPER_EVAL_ISOLATION", None)
         else:
             os.environ["STARK_PAPER_EVAL_ISOLATION"] = previous_isolation
+        if previous_eval_repo_env is None:
+            os.environ.pop(musa_runtime.EVALUATION_REPO_ENV, None)
+        else:
+            os.environ[musa_runtime.EVALUATION_REPO_ENV] = previous_eval_repo_env
         clear_prompt_guidance()
+
+
+def _run_kb_musa(args: argparse.Namespace) -> int:
+    """Run one explicitly bound KB-MUSA task through the official candidate judge.
+
+    The binding is resolved before any provider or judge is started.  With
+    ``--candidate`` the candidate is evaluated exactly once and no provider is
+    constructed; otherwise the real KernelWeaver ``run_workflow`` drives the
+    KB-MUSA candidate TaskSpec and every attempt is scored by KW-KBM-03.
+    """
+    run_name = _resolve_run_name(args)
+    workflow = _resolve_workflow(args, run_name)
+    max_attempts = getattr(args, "max_attempts", None)
+    if max_attempts is not None and int(max_attempts) < 1:
+        raise SystemExit("run-kb-musa: --max-attempts must be a positive integer")
+    device_binding_file = getattr(args, "device_binding_file", None)
+    expected_device_binding_sha256 = getattr(
+        args, "expected_device_binding_sha256", None
+    )
+    if (device_binding_file is None) != (expected_device_binding_sha256 is None):
+        raise SystemExit(
+            "run-kb-musa: --device-binding-file and "
+            "--expected-device-binding-sha256 must be provided together"
+        )
+    external_device_binding = None
+    if device_binding_file is not None:
+        try:
+            external_device_binding = kb_musa_workflow.load_external_device_binding(
+                device_binding_file, expected_device_binding_sha256
+            )
+        except kb_musa_workflow.KbMusaWorkflowError as exc:
+            raise SystemExit(f"run-kb-musa: {exc}") from exc
+    try:
+        judge_settings, judge_settings_profile = (
+            kb_musa_workflow.resolve_kb_musa_judge_settings(
+                profile=getattr(args, "judge_settings_profile", None),
+                input_trials=getattr(args, "input_trials", None),
+                warmup=getattr(args, "warmup", None),
+                repeats=getattr(args, "repeats", None),
+                max_jobs=getattr(args, "max_jobs", None),
+                seed=getattr(args, "seed", None),
+                atol=getattr(args, "atol", None),
+                rtol=getattr(args, "rtol", None),
+                boundary_cases=getattr(args, "boundary_cases", None),
+            )
+        )
+    except kb_musa_workflow.KbMusaWorkflowError as exc:
+        raise SystemExit(f"run-kb-musa: {exc}") from exc
+    try:
+        binding = kb_musa_workflow.prepare_kb_musa_binding(
+            kb_root=args.kb_root,
+            audit_manifest_path=args.reference_audit_manifest,
+            expected_kb_commit=args.expected_kb_commit,
+            expected_audit_sha256=args.expected_audit_sha256,
+            level=args.level,
+            problem_id=args.problem_id,
+            output_root=args.output_dir,
+            cache_root=args.cache_root,
+            python_executable=args.judge_python,
+            timeout_seconds=args.timeout_seconds,
+            expected_runner_sha256=args.expected_runner_sha256,
+            expected_candidate_eval_sha256=args.expected_candidate_eval_sha256,
+            compile_timeout_seconds=args.compile_timeout_seconds,
+            worker_timeout_seconds=args.worker_timeout_seconds,
+            input_trials=judge_settings["input_trials"],
+            warmup=judge_settings["warmup"],
+            repeats=judge_settings["repeats"],
+            max_jobs=judge_settings["max_jobs"],
+            seed=judge_settings["seed"],
+            atol=judge_settings["atol"],
+            rtol=judge_settings["rtol"],
+            boundary_cases=judge_settings["boundary_cases"],
+            settings_profile=judge_settings_profile,
+            external_device_binding=external_device_binding,
+        )
+    except (
+        KbMusaSourceError,
+        KbMusaCandidateError,
+        KbMusaJudgeError,
+        kb_musa_workflow.KbMusaWorkflowError,
+    ) as exc:
+        raise SystemExit(f"run-kb-musa: {exc}") from exc
+
+    candidate_input = getattr(args, "candidate", None)
+    candidate_code: str | None = None
+    candidate_path: Path | None = None
+    if candidate_input:
+        candidate_path = Path(str(candidate_input)).expanduser()
+        if not candidate_path.is_file():
+            raise SystemExit(
+                f"run-kb-musa: --candidate is not a regular file: {candidate_path}"
+            )
+        try:
+            candidate_code = candidate_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise SystemExit(
+                f"run-kb-musa: could not read --candidate {candidate_path}: {exc}"
+            ) from exc
+
+    config = _build_config(args, run_name)
+    if candidate_code is not None:
+        config.max_attempts = 1
+    elif max_attempts is not None:
+        config.max_attempts = int(max_attempts)
+    # This entrypoint never claims a device or the paper evaluator.  The
+    # official KB-MUSA judge result is the only correctness/speed source.
+    config.device = None
+    config.kernelbench_static_check = None
+    config.evaluator_profile = "kb_musa_official"
+    config.measurement_profile = "kb_musa_official_musa_event"
+    config.evaluation_profile = "kb_musa_single_task"
+    config.kernelbench_evaluator = "kb_musa_official"
+
+    evaluator = kb_musa_workflow.KbMusaEvaluator(binding)
+    provider = None
+    portfolio = None
+    deliberation_events: list[dict[str, Any]] = []
+    phase_transition = None
+    phase1_result = None
+    started_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+    wall_start = time.monotonic()
+    try:
+        if candidate_code is not None:
+            evaluation = evaluator.evaluate(binding.task, candidate_code, config)
+            result = kb_musa_workflow.build_kb_musa_direct_result(
+                binding.task, config, candidate_code, evaluation
+            )
+        else:
+            provider = _build_provider(args, run_name)
+            if getattr(args, "deliberation", False):
+                runner = _build_musa_deliberation_runner(provider, args)
+                try:
+                    portfolio = runner.run(binding.task, config)
+                    binding.task.strategy_portfolio = portfolio
+                    deliberation_events = [asdict(event) for event in runner.last_events]
+                finally:
+                    runner.close()
+            split_attempts = getattr(args, "phase_two_split_attempts", None)
+            if split_attempts is not None:
+                phases = run_two_phase(
+                    binding.task, config, provider, evaluator,
+                    workflow=workflow, split_attempts=split_attempts,
+                )
+                result = phases.result
+                phase1_result = phases.phase1_result
+                phase_transition = phases.transition
+            else:
+                result = run_workflow(
+                    binding.task,
+                    config,
+                    provider,
+                    evaluator,
+                    workflow,
+                )
+        finished_at = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+        wall_seconds = round(time.monotonic() - wall_start, 3)
+        tokens = _token_summary(binding.output_root / "cost_http.jsonl")
+        cost_cny = _estimate_cost_cny(tokens, None, None)
+        provider_info = _provider_meta(provider)
+        provider_info["provider_name"] = (
+            None if provider is None else _resolve_provider_name(args, run_name)
+        )
+        provider_info["agent_provider_profile"] = (
+            None if provider is None else _resolve_route_name(args, run_name)
+        )
+        host = {
+            "hostname": socket.gethostname(),
+            "platform": platform.platform(),
+            "python": sys.version.split()[0],
+            "framework_commit": _git_commit(_framework_root()),
+            "framework_dirty": _git_dirty(_framework_root()),
+        }
+        run_meta = kb_musa_workflow.build_kb_musa_run_meta(
+            binding=binding,
+            result=result,
+            config=config,
+            evaluator=evaluator,
+            workflow=result.workflow,
+            direct_candidate=candidate_code is not None,
+            provider_info=provider_info,
+            tokens=tokens,
+            cost_cny=cost_cny,
+            started_at=started_at,
+            finished_at=finished_at,
+            wall_clock_seconds=wall_seconds,
+            argv=list(getattr(args, "kb_musa_argv", sys.argv[1:])),
+            candidate_input=None if candidate_path is None else str(candidate_path),
+            host=host,
+        )
+        run_meta["deliberation"] = strategy_portfolio_to_dict(portfolio)
+        run_meta["deliberation_events"] = deliberation_events
+        run_meta["phase_transition"] = phase_transition
+        run_meta["diagnostics"] = {
+            "status": "unavailable", "reason": "mcu_not_configured", "metrics": None,
+        }
+        run_meta["cost_reason"] = None
+        if tokens.get("accounting_status") in {"unparsable", "usage_incomplete"}:
+            run_meta["cost_reason"] = str(tokens.get("accounting_status"))
+        elif cost_cny is None and int(tokens.get("requests") or 0) > 0:
+            run_meta["cost_reason"] = "price_unavailable"
+        if phase1_result is not None and phase_transition and phase_transition.get("status") == "rerooted":
+            phase1_path = save_run(
+                phase1_result, binding.output_root / "phase1",
+                run_meta={"phase": "phase1", "phase_transition": phase_transition},
+            )
+            run_meta["phase1_run"] = str(phase1_path)
+        run_path = save_run(result, binding.output_root, run_meta=run_meta)
+    except (
+        KbMusaJudgeError,
+        kb_musa_workflow.KbMusaWorkflowError,
+    ) as exc:
+        raise SystemExit(f"run-kb-musa: {exc}") from exc
+    except OSError as exc:
+        raise SystemExit(f"run-kb-musa: could not write run artifacts: {exc}") from exc
+    finally:
+        if provider is not None:
+            _close_provider(provider)
+
+    best = result.nodes[result.best_node_id]
+    print(f"saved={run_path}")
+    print(
+        f"entrypoint=run-kb-musa benchmark_family=kb_musa level={binding.level} "
+        f"problem_id={binding.problem_id} workflow={result.workflow}"
+    )
+    print(
+        f"kb_commit={binding.inventory.kb_commit} "
+        f"audit_sha256={binding.inventory.audit_manifest_sha256} "
+        f"source_sha256={run_meta['source_sha256']}"
+    )
+    print(
+        f"runner_sha256={binding.runner_sha256} "
+        f"candidate_eval_sha256={binding.candidate_eval_sha256}"
+    )
+    print(
+        f"attempts={len(evaluator.attempts)} judge_attempts={evaluator.attempts_path}"
+    )
+    print(
+        f"best_node={result.best_node_id} status={best.status} "
+        f"runtime={shorten_runtime(best.runtime)} speedup={format_speedup(best.speedup)}"
+    )
+    requested = run_meta["requested_settings"]
+    print(
+        "judge_settings_profile={profile} input_trials={input_trials} "
+        "warmup={warmup} repeats={repeats} max_jobs={max_jobs} seed={seed} "
+        "atol={atol} rtol={rtol} boundary_cases={boundary_cases}".format(**requested)
+    )
+    print(
+        f"judge_transport={run_meta['judge_transport']} "
+        f"device_identity={run_meta['evidence']['device_identity']}"
+    )
+    print("hardware_pending=true")
+    return 0
 
 
 def _direct_candidate_result(task, config: StarkConfig, code: str, evaluation) -> RunResult:
@@ -861,17 +1318,18 @@ def _read_cost_events(path: Path) -> list[dict[str, Any]]:
         return events
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return events
-    for line in lines:
+    except OSError as exc:
+        raise ValueError(f"cannot read cost log: {type(exc).__name__}") from exc
+    for line_number, line in enumerate(lines, start=1):
         if not line.strip():
             continue
         try:
             payload = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(payload, dict):
-            events.append(payload)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON at line {line_number}") from exc
+        if not isinstance(payload, dict):
+            raise ValueError(f"non-object event at line {line_number}")
+        events.append(payload)
     return events
 
 
@@ -881,7 +1339,15 @@ def _token_summary(cost_log_path: Path) -> dict[str, Any]:
     Missing usage stays missing (``missing_usage_requests``), never zero: a
     provider that omits usage must not look free in the ledger.
     """
-    events = _read_cost_events(cost_log_path)
+    try:
+        events = _read_cost_events(cost_log_path)
+    except ValueError as exc:
+        return {
+            "source": "http_cost_log", "events": None, "requests": None,
+            "prompt_tokens": None, "completion_tokens": None, "total_tokens": None,
+            "missing_usage_requests": None, "http_seconds": None,
+            "accounting_status": "unparsable", "error": f"cost_log_unparsable: {exc}",
+        }
     summary: dict[str, Any] = {
         "source": "http_cost_log",
         "events": len(events),
@@ -891,6 +1357,7 @@ def _token_summary(cost_log_path: Path) -> dict[str, Any]:
         "total_tokens": 0,
         "missing_usage_requests": 0,
         "http_seconds": 0.0,
+        "accounting_status": "no_http_records",
     }
     if not events:
         return summary
@@ -898,6 +1365,7 @@ def _token_summary(cost_log_path: Path) -> dict[str, Any]:
         totals = summarize_http(events)
     except ValueError as exc:
         summary["error"] = f"cost_log_unparsable: {exc}"
+        summary["accounting_status"] = "unparsable"
         return summary
     input_tokens = totals.get("input_tokens")
     output_tokens = totals.get("output_tokens")
@@ -905,13 +1373,22 @@ def _token_summary(cost_log_path: Path) -> dict[str, Any]:
     summary.update(
         {
             "requests": int(totals.get("llm_requests_total") or 0),
-            "prompt_tokens": int(input_tokens or 0),
-            "completion_tokens": int(output_tokens or 0),
-            "total_tokens": int(total_tokens or 0),
-            "missing_usage_requests": int(totals.get("input_tokens_missing_requests") or 0)
-            + int(totals.get("output_tokens_missing_requests") or 0),
+            "prompt_tokens": input_tokens,
+            "completion_tokens": output_tokens,
+            "total_tokens": total_tokens,
+            "prompt_tokens_known_subtotal": totals.get("input_tokens_known_subtotal"),
+            "completion_tokens_known_subtotal": totals.get("output_tokens_known_subtotal"),
+            "total_tokens_known_subtotal": totals.get("total_tokens_known_subtotal"),
+            "missing_usage_requests": max(
+                int(totals.get("input_tokens_missing_requests") or 0),
+                int(totals.get("output_tokens_missing_requests") or 0),
+                int(totals.get("total_tokens_missing_requests") or 0),
+            ),
             "http_seconds": round(float(totals.get("http_seconds_completed_requests") or 0.0), 3),
             "logged_total_tokens": total_tokens,
+            "accounting_status": "complete" if all(
+                value is not None for value in (input_tokens, output_tokens, total_tokens)
+            ) else "usage_incomplete",
         }
     )
     return summary
@@ -931,11 +1408,15 @@ def _price_setting(args: argparse.Namespace, attr: str, env_key: str) -> float |
 
 
 def _estimate_cost_cny(tokens: dict[str, Any], price_input: float | None, price_output: float | None) -> float | None:
+    if tokens.get("accounting_status") in {"unparsable", "usage_incomplete"}:
+        return None
     if price_input is None or price_output is None:
         # A run with no metered request costs nothing; a metered run without
         # prices stays unknown rather than silently zero.
         if int(tokens.get("requests") or 0) == 0 and int(tokens.get("total_tokens") or 0) == 0:
             return 0.0
+        return None
+    if tokens.get("prompt_tokens") is None or tokens.get("completion_tokens") is None:
         return None
     return round(
         int(tokens.get("prompt_tokens") or 0) / 1_000_000 * float(price_input)
@@ -974,12 +1455,12 @@ def _musa_run_meta(
     started_at: str,
     tokens: dict[str, Any],
     cost_log_path: Path,
+    eval_repo: musa_runtime.EvaluationRepo,
     result=None,
 ) -> dict[str, Any]:
     """MUSA run provenance required by the W3 preregistration."""
     run_name = config.run_profile or _resolve_run_name(args)
-    kernelbench_root = _resolve_kernelbench_root(args, run_name)
-    eval_repo_path = Path(str(kernelbench_root)).expanduser()
+    eval_repo_path = eval_repo.root
     eval_repo_commit = _git_commit(eval_repo_path)
     provider_meta = _provider_meta(provider)
     price_input = _price_setting(args, "price_input", "KERNELWEAVER_PRICE_INPUT_CNY_PER_MTOK")
@@ -1042,6 +1523,7 @@ def _musa_run_meta(
             "eval_repo_commit": eval_repo_commit,
         },
         "eval_repo": str(eval_repo_path),
+        "eval_repo_source": eval_repo.source,
         "tokens": tokens,
         "cost_cny": _estimate_cost_cny(tokens, price_input, price_output),
         "price_input_cny_per_mtok": price_input,
@@ -1062,14 +1544,9 @@ def _musa_run_meta(
     }
 
 
-def _build_judge_config(args: argparse.Namespace) -> MusaJudgeConfig:
-    repo = getattr(args, "judge_repo", None) or os.environ.get("KERNELWEAVER_KERNELBENCH_ROOT")
-    if not repo:
-        raise SystemExit(
-            "--judge run_task requires --judge-repo (or KERNELWEAVER_KERNELBENCH_ROOT) pointing at the MUSA evaluation repo."
-        )
+def _build_judge_config(args: argparse.Namespace, eval_repo: musa_runtime.EvaluationRepo) -> MusaJudgeConfig:
     return MusaJudgeConfig(
-        eval_repo=repo,
+        eval_repo=eval_repo.root,
         task_dir=args.task_dir,
         python_exe=str(getattr(args, "judge_python", None) or sys.executable),
         runner=getattr(args, "judge_runner", None),
@@ -1332,6 +1809,7 @@ def _summarize_runs(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    args.kb_musa_argv = list(argv) if argv is not None else sys.argv[1:]
     if args.command == "run-demo":
         return _run_demo(args)
     if args.command == "run-triton":
@@ -1340,6 +1818,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_kernelbench(args)
     if args.command == "run-musa":
         return _run_musa(args)
+    if args.command == "run-kb-musa":
+        return _run_kb_musa(args)
     if args.command == "run-kernelbench-batch":
         return _run_kernelbench_batch(args)
     if args.command == "verify-kernelbench":

@@ -65,6 +65,10 @@ class TaskSpec:
     # The task package's own judge contract (tier, dtype/tolerance, library
     # policy, kernel scope, frozen list).  Only MUSA task packages declare one.
     musa_contract: MusaTaskContract | None = None
+    # Optional, task-scoped strategy priors. Search still validates candidates
+    # with the existing evaluator and never treats model reviews as evidence.
+    strategy_portfolio: Any | None = None
+    phase_transition: dict[str, Any] | None = None
 
     def strategy_map(self) -> dict[str, StrategySpec]:
         return {strategy.name: strategy for strategy in self.strategy_catalog}

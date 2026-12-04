@@ -36,8 +36,13 @@ def load_usage(run_path: Path) -> dict:
     payload = json.loads(run_path.read_text(encoding="utf-8"))
     meta = payload.get("run_meta") or {}
     tokens = meta.get("tokens") or {}
-    prompt = int(tokens.get("prompt_tokens") or 0)
-    completion = int(tokens.get("completion_tokens") or 0)
+    prompt = tokens.get("prompt_tokens")
+    completion = tokens.get("completion_tokens")
+    prompt = int(prompt) if prompt is not None else None
+    completion = int(completion) if completion is not None else None
+    total = tokens.get("total_tokens")
+    if total is None and prompt is not None and completion is not None:
+        total = prompt + completion
     return {
         "run": str(run_path),
         "task": payload.get("task_name"),
@@ -53,8 +58,9 @@ def load_usage(run_path: Path) -> dict:
         "requests": int(tokens.get("requests") or 0),
         "prompt_tokens": prompt,
         "completion_tokens": completion,
-        "total_tokens": int(tokens.get("total_tokens") or (prompt + completion)),
+        "total_tokens": int(total) if total is not None else None,
         "missing_usage_requests": int(tokens.get("missing_usage_requests") or 0),
+        "accounting_status": tokens.get("accounting_status"),
         "model_ids": [
             {"role": entry.get("role"), "profile": entry.get("profile"), "model": entry.get("model")}
             for entry in ((meta.get("provider") or {}).get("providers") or [])
@@ -69,12 +75,12 @@ def load_usage(run_path: Path) -> dict:
 
 
 def estimate_cny(
-    prompt_tokens: int,
-    completion_tokens: int,
+    prompt_tokens: int | None,
+    completion_tokens: int | None,
     price_input: float | None,
     price_output: float | None,
 ) -> float | None:
-    if price_input is None or price_output is None:
+    if price_input is None or price_output is None or prompt_tokens is None or completion_tokens is None:
         return None
     return prompt_tokens / 1_000_000 * price_input + completion_tokens / 1_000_000 * price_output
 
@@ -141,8 +147,14 @@ def main() -> int:
         row["estimated_cny"] = cost
         row["cost_source"] = source
         rows.append(row)
-        total_prompt += row["prompt_tokens"]
-        total_completion += row["completion_tokens"]
+        if row["prompt_tokens"] is None:
+            total_prompt = None
+        elif total_prompt is not None:
+            total_prompt += row["prompt_tokens"]
+        if row["completion_tokens"] is None:
+            total_completion = None
+        elif total_completion is not None:
+            total_completion += row["completion_tokens"]
         total_requests += row["requests"]
         if cost is None:
             cost_known = False
