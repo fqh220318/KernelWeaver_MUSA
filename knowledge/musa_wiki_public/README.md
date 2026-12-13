@@ -30,9 +30,6 @@ public_general`. The architecture mapping was checked on 2026-12-11:
 - `torch 2.2.0` + `torch_musa 1.3.0+81caf0a`:
   `torch.musa.get_device_properties(0)` reports `MTT S4000`, `major=2`,
   `minor=2`, capability `(2, 2)`, `multi_processor_count=56`.
-- Public documentation: `CV-CUDA_musa` release `v0.16.0-musa-public`,
-  `docs/musa/musa.md`, states the validated offload architecture is `mp_22` for
-  S4000 (`mp_31` for S5000). See `sources/source-mthreads-musa-porting.md`.
 - Runtime compile target: `torch_musa.utils.musa_extension._get_musa_arch()`
   returned `22`. The official judge KB `src/kernelbench/extension.py`
   `runtime_fingerprint()` builds `device_arch = mp_{N}` from that value and
@@ -47,15 +44,13 @@ public_general`. The architecture mapping was checked on 2026-12-11:
   the runtime fingerprint.
 - SDK compatibility boundary: the cited programming guide is 4.3.x, the local
   toolkit is 3.1.0 (`mcc 3.1.0`, driver query
-  `20241025 release kuae1.3.0_musa3.1.0`), and the porting note validated
-  5.1.0. Only version-independent general guidance was retained; item-by-item
+  `20241025 release kuae1.3.0_musa3.1.0`). Only version-independent
+  general guidance was retained; item-by-item
   API/behavior compatibility between these versions was **not** verified, and
   no hardware correctness or performance claim is made.
-- The older CUDA/SM86 corpus uses the same mechanism: a frozen corpus path plus
-  a matching `operator_memory_target_arch` in `configs/search`. MUSA profiles
-  must pair `knowledge/musa_wiki_public` with `operator_memory_target_arch:
-  mp_22`; `scripts/audit_musa_wiki.py` and `tests/test_musa_wiki.py` assert that
-  pairing when such a profile exists.
+- MUSA profiles pair `knowledge/musa_wiki_public` with
+  `operator_memory_target_arch: mp_22`; `scripts/audit_musa_wiki.py` and
+  `tests/test_musa_wiki.py` assert that pairing when such a profile exists.
 - The pinned MUSA prefixes are also present in the shared
   `src/knowledge/public_wiki.py` source allow-list, so
   `PublicKernelWiki("knowledge/musa_wiki_public", target_arch="mp_22")` loads

@@ -14,10 +14,7 @@ mp_22:
   local_toolkit:
     toolkit: "3.1.0"
     driver_version_query: "20241025 release kuae1.3.0_musa3.1.0"
-  public_mapping:
-    source: source-mthreads-musa-porting
-    statement: "validated offload architecture mp_22 for MTT S4000; mp_31 for MTT S5000"
   notes:
-    - "The device capability 2.2 reported by torch_musa matches the mp_22 offload architecture named in public Moore Threads documentation."
+    - "The official judge runtime fingerprint and torch_musa extension arch detection both reported mp_22 for this S4000; recheck on another device."
     - "The public MUSA SDK 4.3.x programming guide states a warp size of 128 for SUDI and QY architectures; the installed device reports warpSize 128."
-    - "The installed toolkit is 3.1.0 while the cited programming guide is 4.3.x and the porting note validated 5.1.0; version differences remain a documented risk."
+    - "The installed toolkit is 3.1.0 while the cited programming guide is 4.3.x; version differences remain a documented risk."
