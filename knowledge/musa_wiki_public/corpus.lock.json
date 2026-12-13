@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "sha256": "ccb564bc4367d45cd7d05813f10dcacb09b37e319647fd8ca464c7b839eda9b2",
+  "files": {
+    "data/aliases.yaml": "5abc3eade58246b6547d29c7cb40724a352f647aa728284f4a0bfbdeb2a00421",
+    "data/architectures.yaml": "7d509f406bafc74a0749175d30c1f13c0fbcd215362de7cb9fe4fd7bdfdcdf63",
+    "data/operators.yaml": "a5377a2637c07d59d4c66d23761b2785e8404b45f8969df82e1b08157a053253",
+    "index.yaml": "3ec268fb326545dea53014ac0b32bdf5c7869c680fc3dc9af0c47c7e9faad340",
+    "sources/source-mthreads-musa-porting-supported.md": "5108c913418f1366a8a5c4cc5ea2c7668cab591180b62f98a870aaf6f1f0a5f6",
+    "sources/source-mthreads-musa-porting.md": "8edd6f75fc3a13561eacdfb4dd1ccb61f85a4f051817a18dc21e68df28994e34",
+    "sources/source-musa-pg-ch02-simt.md": "77a6a931390568afbc1af8ace22bf5641672a0f0a9f8099d4ac727a647ce3ed0",
+    "sources/source-musa-pg-ch05-async.md": "88a27a5750157381aa1f869fa146568e3687009923e543bd44ba889e99a909d4",
+    "sources/source-musa-pg-ch05-execution.md": "723c2ee7d3b3cceca866ed82802706071b3c0b04f7646b7a5aa09664db71d089",
+    "sources/source-musa-pg-ch05-sync.md": "df973a5aa30242690fb16c0b99b2e4a83b0f3b6bb456cb6e71115e0a11e3ebcb",
+    "sources/source-musa-pg-ch07-mublas.md": "d36a08e0ec6990b557f7dfa30b535e1f8d711224cb57add860ba4a3b4235fc64",
+    "sources/source-musa-pg-ch09-gemm.md": "66937f575e8cc92005c579583f46166038e64615bed25ebd50706d6b815848a5",
+    "sources/source-musa-pg-ch09-kernel.md": "c68930e7ead8f3513506441e6a59d2a977a60de33f18750d4759402f17e23776",
+    "sources/source-musa-pg-ch09-memory.md": "31359b607d2945bd090121a78ffb89f85f9aa004e19a2ddcc24333784696d501",
+    "sources/source-musa-pg-ch09-reduction-shared.md": "ea342fa223256894df1add80b7158590ee03c65e6eb91c6d9924124d535ea0c7",
+    "sources/source-musa-pg-ch09-reduction.md": "fdd8d95c81015298409f9a16f8c5c01eb318312cdb0cced6b3965a00825807da",
+    "sources/source-musa-pg-ch10-mudnn.md": "ae3ba7191495297c02c81245fabb731f7a882ab57cf3ce5fbe5fd935b8ad6f27",
+    "wiki/contracts/general.md": "45da5b866df867fc8667b10b783e4819bb8497e783e1a8f7b949da1077223436",
+    "wiki/hardware/mp_22.md": "22ff8cd3d2e9a1a683619213f409299c3c1a886222d9c39cf2aa5c866020d7ab",
+    "wiki/operators/convolution.md": "85eb1cf6a91b7727c78b71cd64b9c2e94c1572a17cd53bc10bdd2b0726ba3d1f",
+    "wiki/operators/elementwise.md": "d3dd079de19650316001441697609e8a52a65c8d6259b6c70750ec8416b19723",
+    "wiki/operators/groupnorm.md": "0d505c773a2a4724ee020c60f4edcfee472baff0686dd3fd536541165ea45bfc",
+    "wiki/operators/matmul.md": "40a5e9dee02d6473fbaeeb516f37fb5f395d54696b71e58367616ba0d02b61c0",
+    "wiki/operators/pooling.md": "5294dbb7849c615bc662f103e4cd25fcf958ec3e6ce1723d0f3ce500006f2411",
+    "wiki/operators/reduction.md": "5cd6722a11a8adb9eb87e051dea872aba3ce2c3472e03d528521b71f36b55075",
+    "wiki/operators/transposed_convolution.md": "af55d9eb0344cbab91a422f78f959dd0950039eb5762220cdd88a44dae75e465"
+  },
+  "frozen_at": "2026-12-10T19:18:08.497457+00:00"
+}

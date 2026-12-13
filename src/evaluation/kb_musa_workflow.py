@@ -1472,6 +1472,7 @@ def build_kb_musa_run_meta(
     argv: list[str] | tuple[str, ...],
     candidate_input: str | None = None,
     host: dict[str, Any] | None = None,
+    memory_profile: str | None = None,
 ) -> dict[str, Any]:
     """Build the KB-MUSA ``run_meta`` block persisted beside ``run.json``."""
     if not isinstance(binding, KbMusaBinding):
@@ -1549,6 +1550,7 @@ def build_kb_musa_run_meta(
         "search_profile": config.search_profile,
         "evaluator_profile": config.evaluator_profile,
         "measurement_profile": config.measurement_profile,
+        "memory_profile": memory_profile,
         "attempts": {
             "count": len(attempts),
             "path": str(evaluator.attempts_path),

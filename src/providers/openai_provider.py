@@ -545,7 +545,15 @@ class OpenAICompatibleProvider(AgentProvider):
                 {"type": "none"} if self.config.claude_tool_choice_format == "object" else "none"
             )
         else:
-            request_body["messages"].insert(0, {"role": "system", "content": system_prompt})
+            # 2026-12-11 T3 transport deviation: the upstream gpt-6-astra route
+            # returns an empty SSE stream whenever a `system` role message is
+            # present (verified: system+user 0/4 vs merged user 4/4).  Merge the
+            # system instruction into the single user message; the content is
+            # unchanged and all four arms use the same framing.
+            request_body["messages"] = [{
+                "role": "user",
+                "content": system_prompt + "\n\n" + request_body["messages"][0]["content"],
+            }]
         return self._post_json(self._build_endpoint("chat_completions"), request_body)
 
     def _responses_request(

@@ -237,6 +237,15 @@ def _add_musa_run_arguments(parser: argparse.ArgumentParser) -> None:
     _add_provider_routing_arguments(parser)
     parser.add_argument("--env-file", default=None)
     parser.add_argument(
+        "--campaign-journal",
+        default=None,
+        help=(
+            "Explicit cross-task experience journal JSON path. Only used when the "
+            "search profile enables long-term memory; overrides "
+            "<output-dir>/long_term_memory.json."
+        ),
+    )
+    parser.add_argument(
         "--candidate",
         default=None,
         help="Direct no-LLM candidate: evaluate this model_new.py once instead of running the search workflow.",
@@ -393,6 +402,15 @@ def _add_kb_musa_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--provider", default=None, choices=PROVIDER_CHOICES)
     _add_provider_routing_arguments(parser)
     parser.add_argument("--env-file", default=None)
+    parser.add_argument(
+        "--campaign-journal",
+        default=None,
+        help=(
+            "Explicit cross-task experience journal JSON path. Only used when the "
+            "search profile enables long-term memory; overrides "
+            "<output-dir>/long_term_memory.json."
+        ),
+    )
     parser.add_argument("--deliberation", action="store_true",
                         help="Run opt-in three-model strategy proposal and review before search.")
     parser.add_argument("--deliberation-models", default="gpt-6-astra,claude-opus-5,deepseek-v4-pro",
@@ -666,6 +684,26 @@ def _build_config(args: argparse.Namespace, run_name: str) -> StarkConfig:
         "operator_memory_experimental_page_ids",
         search_settings.get("domain_wiki_experimental_page_ids") or [],
     )
+    long_term_memory_enabled = bool(search_settings.get("long_term_memory_enabled", False))
+    campaign_journal = getattr(args, "campaign_journal", None)
+    if campaign_journal and not getattr(args, "search_profile", None):
+        # A campaign journal is shared evidence; the memory arm must be chosen
+        # explicitly rather than silently inferred from the run profile.
+        raise SystemExit(
+            "--campaign-journal requires an explicit --search-config (for example "
+            "--search-config main_memory_longterm): the memory arm must never be "
+            "inferred from the run profile in campaign mode."
+        )
+    if long_term_memory_enabled and campaign_journal:
+        # Explicit campaign journal (memory A/B arm): the caller owns the path,
+        # so paired runs can share one journal or isolate it deliberately.
+        long_term_memory_path: str | None = str(Path(campaign_journal).expanduser())
+    elif long_term_memory_enabled:
+        long_term_memory_path = str(Path(getattr(args, "output_dir", "runs")) / "long_term_memory.json")
+    else:
+        # A/B control arms disable the journal entirely; --campaign-journal is
+        # accepted but has no effect.
+        long_term_memory_path = None
     return StarkConfig(
         max_attempts=max_attempts,
         search_policy_path=(str(asset_path(str(search_settings["search_policy_path"])).resolve())
@@ -706,9 +744,8 @@ def _build_config(args: argparse.Namespace, run_name: str) -> StarkConfig:
         semantics_enabled=semantics_settings["enabled"],
         semantics_mode=semantics_settings["mode"],
         semantics_max_anchor_hints=semantics_settings["max_anchor_hints"],
-        long_term_memory_enabled=bool(search_settings.get("long_term_memory_enabled", False)),
-        long_term_memory_path=(str(Path(getattr(args, "output_dir", "runs")) / "long_term_memory.json")
-                               if search_settings.get("long_term_memory_enabled", False) else None),
+        long_term_memory_enabled=long_term_memory_enabled,
+        long_term_memory_path=long_term_memory_path,
         long_term_memory_top_k=int(search_settings.get("long_term_memory_top_k", 4)),
         long_term_memory_exploration_ratio=float(search_settings.get("long_term_memory_exploration_ratio", 0.0)),
         local_tuning_enabled=bool(search_settings.get("local_tuning_enabled", False)),
@@ -1124,6 +1161,7 @@ def _run_kb_musa(args: argparse.Namespace) -> int:
             argv=list(getattr(args, "kb_musa_argv", sys.argv[1:])),
             candidate_input=None if candidate_path is None else str(candidate_path),
             host=host,
+            memory_profile=_memory_profile(args, config),
         )
         run_meta["deliberation"] = strategy_portfolio_to_dict(portfolio)
         run_meta["deliberation_events"] = deliberation_events
@@ -1448,6 +1486,8 @@ _MEMORY_PROFILE_BY_SEARCH = {
     "main_memory_longterm": "longterm",
     "main_memory_public_control": "short_public_control",
     "main_memory_public_wiki_sm86": "short_public_wiki_sm86",
+    "main_memory_wiki_musa": "short_public_wiki_musa",
+    "memory_wiki_musa": "short_longterm_wiki_musa",
     "memory_wiki_sm86": "short_longterm_wiki_sm86",
 }
 

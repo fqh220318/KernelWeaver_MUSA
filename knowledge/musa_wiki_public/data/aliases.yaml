@@ -1,0 +1,8 @@
+matmul: [gemm, mm, bmm, linear, matrix-multiplication]
+elementwise: [activation, elu, leakyrelu, leaky-relu, gelu, relu, tanh, sigmoid]
+convolution: [conv, conv2d, conv3d, img2col, im2col]
+transposed_convolution: [deconvolution, convtranspose, transposed-convolution]
+maxpool: [max-pooling, maxpool2d]
+avgpool: [average-pooling, adaptive-pooling, avgpool2d]
+reduction: [sum, mean, amax, amin, min, max]
+groupnorm: [group-normalization, group_norm]

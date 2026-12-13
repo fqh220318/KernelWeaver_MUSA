@@ -7,7 +7,7 @@ import hashlib
 import json
 import re
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import yaml
 
@@ -19,6 +19,24 @@ PUBLIC_ROOT = asset_path("knowledge/kernelwiki_public")
 _LEAK = re.compile(r"\b(?:kernelbench|L\d+[_ -]?P\d+|P\d{1,3}|ModelNew)\b|\bruns/|\bbest_code\.py\b|\b\d+(?:\.\d+)?\s*[x×]\s*speedup", re.I)
 _FORBIDDEN_KEYS = {"problem_ids", "problem_id", "task_name", "performance_claims", "benchmark_results", "match", "shapes", "shape", "speedup"}
 _METHODS = {"sum", "mean", "amax", "amin", "cumsum", "cumprod", "matmul", "mm", "bmm", "softmax", "log_softmax", "sigmoid", "relu", "tanh"}
+# MUSA source prefixes and their exact pinned revisions.  A manual lock refresh
+# must not be able to admit a source from a different SDK/release version.
+_MUSA_SOURCE_REVISIONS = (
+    ("docs.mthreads.com", "/musa-sdk/version-4.3.x/programming_guide/", "MUSA SDK 4.3.x"),
+    ("raw.githubusercontent.com", "/MooreThreads/CV-CUDA_musa/release/v0.16.0-musa-public/", "CV-CUDA_musa release/v0.16.0-musa-public"),
+    ("github.com", "/MooreThreads/CV-CUDA_musa/blob/release/v0.16.0-musa-public/", "CV-CUDA_musa release/v0.16.0-musa-public"),
+)
+
+
+def _repeated_unquote(raw: str, rounds: int = 3) -> str:
+    """Percent-decode repeatedly so double-encoded separators/traversal surface."""
+    value = raw
+    for _ in range(rounds):
+        decoded = unquote(value)
+        if decoded == value:
+            break
+        value = decoded
+    return value
 
 
 def corpus_files(path: Path) -> list[Path]:
@@ -82,13 +100,55 @@ def audit_public_corpus(path: Path, *, check_lock: bool = True) -> dict:
             if front["confidence"] not in {"source-reported", "inferred"}:
                 raise ValueError(f"Unsupported evidence claim: {file}")
             if file.relative_to(path).parts[0] == "sources":
-                url = urlparse(str(front.get("url", "")))
+                raw_url = str(front.get("url", ""))
+                url = urlparse(raw_url)
+                decoded_raw = _repeated_unquote(raw_url)
+                decoded = urlparse(decoded_raw)
+                decode_chain = "\n".join(
+                    (raw_url, unquote(raw_url), unquote(unquote(raw_url)))
+                ).lower()
+                encoded_separator = "%2f" in decode_chain or "%5c" in decode_chain
+                decoded_segments = [
+                    segment.split(";", 1)[0] for segment in decoded.path.split("/")
+                ]
+                traversal = (
+                    any(segment == ".." for segment in decoded_segments)
+                    or ".." in decoded.path.split("/")
+                )
+                # Reject credentials, query, fragment, encoded separators and
+                # traversal before the pinned allow-list check; a prefix match
+                # alone must not admit a URL that escapes or decorates its
+                # pinned source.
+                safe_url = (url.scheme == "https" and bool(url.hostname)
+                            and decoded.scheme == "https" and bool(decoded.hostname)
+                            and "@" not in url.netloc and "?" not in raw_url and "#" not in raw_url
+                            and "@" not in decoded.netloc and "?" not in decoded_raw and "#" not in decoded_raw
+                            and not url.username and not url.password
+                            and not url.query and not url.fragment
+                            and not decoded.username and not decoded.password
+                            and not decoded.query and not decoded.fragment
+                            and "\\" not in decoded.path
+                            and not encoded_separator
+                            and not traversal)
+                expected_revision = next(
+                    (
+                        revision
+                        for host, prefix, revision in _MUSA_SOURCE_REVISIONS
+                        if url.hostname == host and url.path.startswith(prefix)
+                    ),
+                    None,
+                )
                 pinned = (url.hostname == "docs.nvidia.com" and "/archive/12.6.0/" in url.path
                           or url.hostname == "raw.githubusercontent.com" and url.path.startswith("/pytorch/pytorch/v2.6.0/")
                           or url.hostname == "docs.pytorch.org" and url.path.startswith("/docs/2.6/")
                           or url.hostname == "developer.nvidia.com" and url.path == "/gpugems/gpugems3/part-vi-gpu-computing/chapter-39-parallel-prefix-sum-scan-cuda"
-                          or url.hostname == "arxiv.org" and url.path == "/abs/2205.14135v1")
-                if url.scheme != "https" or not pinned or not front.get("revision"):
+                          or url.hostname == "arxiv.org" and url.path == "/abs/2205.14135v1"
+                          # MUSA public documentation, pinned by exact version/release path.
+                          or expected_revision is not None)
+                revision_ok = bool(front.get("revision")) and (
+                    expected_revision is None or str(front.get("revision")) == expected_revision
+                )
+                if not safe_url or not pinned or not revision_ok:
                     raise ValueError(f"Source needs an approved, versioned primary URL: {file}")
             elif not front.get("sources"):
                 raise ValueError(f"Wiki page has no sources: {file}")

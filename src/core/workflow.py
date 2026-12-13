@@ -140,6 +140,14 @@ def _new_stats() -> dict:
         "failure_stage_counts": {},
         "invalid_proposals": 0,
         "provider_errors": 0,
+        # Cross-task experience journal telemetry (one record per run).  The
+        # three states are filled by ``run_workflow``'s supporting workflows;
+        # workflows that do not read the journal keep the zero/None defaults.
+        "task_experience_journal_path": None,
+        "task_experience_available": 0,
+        "task_experience_count": 0,
+        "task_experience_injected": False,
+        "task_experience_after_run": 0,
     }
 
 
@@ -362,6 +370,12 @@ def run_stark(task: TaskSpec, config: StarkConfig, provider, evaluator) -> RunRe
     workflow_guidance = _evidence_workflow_guidance(task, config.evidence_workflow_enabled)
     stats["evidence_workflow_enabled"] = bool(workflow_guidance)
     stats["operator_memory_evidence"] = [item["id"] for item in operator_memory_evidence]
+    stats["task_experience_journal_path"] = (
+        str(config.long_term_memory_path) if experience_journal is not None else None
+    )
+    stats["task_experience_available"] = (
+        len(experience_journal.entries) if experience_journal is not None else 0
+    )
     stats["task_experience_count"] = len(task_experience)
     stats["operator_memory_matches"] = [
         {
@@ -413,6 +427,10 @@ def run_stark(task: TaskSpec, config: StarkConfig, provider, evaluator) -> RunRe
         exploration_slots = int(round(config.max_attempts * exploration_ratio))
         use_long_term = bool(task_experience) and (attempt_index > exploration_slots)
         active_long_term = task_experience if use_long_term else []
+        # "Injected" means a non-empty journal retrieval was actually handed to
+        # the plan/code/debug context builders (local tuning bypasses them).
+        if active_long_term and tuning is None:
+            stats["task_experience_injected"] = True
 
         if config.verbose:
             print(
@@ -505,6 +523,9 @@ def run_stark(task: TaskSpec, config: StarkConfig, provider, evaluator) -> RunRe
     )
     if experience_journal:
         experience_journal.record(task, result)
+        # ``available`` is the pre-run journal size; this post-record count
+        # proves the run actually persisted its own lessons.
+        stats["task_experience_after_run"] = len(experience_journal.entries)
     return result
 
 
