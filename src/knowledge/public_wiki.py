@@ -19,12 +19,21 @@ PUBLIC_ROOT = asset_path("knowledge/kernelwiki_public")
 _LEAK = re.compile(r"\b(?:kernelbench|L\d+[_ -]?P\d+|P\d{1,3}|ModelNew)\b|\bruns/|\bbest_code\.py\b|\b\d+(?:\.\d+)?\s*[x×]\s*speedup", re.I)
 _FORBIDDEN_KEYS = {"problem_ids", "problem_id", "task_name", "performance_claims", "benchmark_results", "match", "shapes", "shape", "speedup"}
 _METHODS = {"sum", "mean", "amax", "amin", "cumsum", "cumprod", "matmul", "mm", "bmm", "softmax", "log_softmax", "sigmoid", "relu", "tanh"}
-# MUSA source prefixes and their exact pinned revisions.  A manual lock refresh
-# must not be able to admit a source from a different SDK/release version.
-_MUSA_SOURCE_REVISIONS = (
+# Pinned source prefixes and their exact revisions.  A manual lock refresh must
+# not be able to admit a source from a different SDK/release/version.
+_PINNED_SOURCE_REVISIONS = (
     ("docs.mthreads.com", "/musa-sdk/version-4.3.x/programming_guide/", "MUSA SDK 4.3.x"),
-    ("raw.githubusercontent.com", "/MooreThreads/CV-CUDA_musa/release/v0.16.0-musa-public/", "CV-CUDA_musa release/v0.16.0-musa-public"),
-    ("github.com", "/MooreThreads/CV-CUDA_musa/blob/release/v0.16.0-musa-public/", "CV-CUDA_musa release/v0.16.0-musa-public"),
+    ("raw.githubusercontent.com", "/pytorch/pytorch/v2.2.0/", "PyTorch v2.2.0"),
+    ("arxiv.org", "/abs/2205.14135v1", "arXiv 2205.14135v1"),
+    ("developer.nvidia.com", "/gpugems/gpugems3/part-vi-gpu-computing/chapter-39-parallel-prefix-sum-scan-cuda", "GPU Gems 3, chapter 39 (2007)"),
+)
+
+# The shared engine also loads the MUSA corpus; its source allow-list is the
+# strict subset below and must never inherit the CUDA-corpus entries above.
+_MUSA_PINNED_SOURCE_REVISIONS = (
+    ("docs.mthreads.com", "/musa-sdk/version-4.3.x/programming_guide/", "MUSA SDK 4.3.x"),
+    ("raw.githubusercontent.com", "/pytorch/pytorch/v2.2.0/", "PyTorch v2.2.0"),
+    ("arxiv.org", "/abs/2205.14135v1", "arXiv 2205.14135v1"),
 )
 
 
@@ -79,6 +88,10 @@ def audit_public_corpus(path: Path, *, check_lock: bool = True) -> dict:
     metadata = yaml.safe_load((path / "index.yaml").read_text())
     if metadata.get("knowledge_scope") != "public_general":
         raise ValueError("Strict retrieval requires knowledge_scope: public_general")
+    backend = str(metadata.get("backend") or "").strip().lower()
+    allowed_sources = (
+        _MUSA_PINNED_SOURCE_REVISIONS if backend == "musa" else _PINNED_SOURCE_REVISIONS
+    )
     pages = {}
     for file in corpus_files(path):
         raw = file.read_text(encoding="utf-8")
@@ -133,18 +146,22 @@ def audit_public_corpus(path: Path, *, check_lock: bool = True) -> dict:
                 expected_revision = next(
                     (
                         revision
-                        for host, prefix, revision in _MUSA_SOURCE_REVISIONS
+                        for host, prefix, revision in allowed_sources
                         if url.hostname == host and url.path.startswith(prefix)
                     ),
                     None,
                 )
-                pinned = (url.hostname == "docs.nvidia.com" and "/archive/12.6.0/" in url.path
-                          or url.hostname == "raw.githubusercontent.com" and url.path.startswith("/pytorch/pytorch/v2.6.0/")
-                          or url.hostname == "docs.pytorch.org" and url.path.startswith("/docs/2.6/")
-                          or url.hostname == "developer.nvidia.com" and url.path == "/gpugems/gpugems3/part-vi-gpu-computing/chapter-39-parallel-prefix-sum-scan-cuda"
-                          or url.hostname == "arxiv.org" and url.path == "/abs/2205.14135v1"
-                          # MUSA public documentation, pinned by exact version/release path.
-                          or expected_revision is not None)
+                if backend == "musa":
+                    # The MUSA corpus may only cite the pinned MUSA/PyTorch/arXiv
+                    # prefixes; the CUDA-corpus allow-list is not inherited.
+                    pinned = expected_revision is not None
+                else:
+                    pinned = (url.hostname == "docs.nvidia.com" and "/archive/12.6.0/" in url.path
+                              or url.hostname == "raw.githubusercontent.com" and url.path.startswith("/pytorch/pytorch/v2.6.0/")
+                              or url.hostname == "docs.pytorch.org" and url.path.startswith("/docs/2.6/")
+                              or url.hostname == "developer.nvidia.com" and url.path == "/gpugems/gpugems3/part-vi-gpu-computing/chapter-39-parallel-prefix-sum-scan-cuda"
+                              or url.hostname == "arxiv.org" and url.path == "/abs/2205.14135v1"
+                              or expected_revision is not None)
                 revision_ok = bool(front.get("revision")) and (
                     expected_revision is None or str(front.get("revision")) == expected_revision
                 )

@@ -1,6 +1,6 @@
 ---
 id: "musa-groupnorm"
-title: "GroupNorm statistics and affine pass (inferred)"
+title: "Group normalization domains"
 type: "kernel"
 knowledge_scope: "public_general"
 origin: "public_documentation"
@@ -10,16 +10,16 @@ reproducibility: "documentation"
 architectures: ["mp_22"]
 backends: ["musa"]
 operator_families: ["groupnorm"]
-tags: ["groupnorm", "group-normalization", "reduction", "elementwise"]
-priority: 60
-sources: ["source-musa-pg-ch09-reduction", "source-musa-pg-ch09-reduction-shared", "source-musa-pg-ch09-memory", "source-musa-pg-ch09-kernel"]
-applicability: ["Group normalization that computes per-group mean and variance over the normalized axes and then applies an affine transform."]
+tags: ["groupnorm"]
+priority: 80
+sources: ["source-torch-norm", "source-musa-practices"]
+applicability: ["GroupNorm; channels must satisfy the configured grouping."]
 advice:
-  - "GroupNorm needs per-group mean and variance over the normalized axes; compute them with the block-level reduction pattern: registers first, shared-memory partials next, a single global write last."
-  - "Apply the affine transform as a pointwise pass with vectorized, coalesced accesses after the statistics are available."
-  - "Keep the group count, epsilon, affine parameters and accumulation dtype from the reference; do not change the reduction order beyond the reference tolerance."
-  - "The cited MUSA SDK guide has no dedicated GroupNorm section; this page infers the mapping from its public reduction and memory guidance."
-acceptance: ["Validate mean/variance, epsilon and affine semantics against the reference before timing; retain a change only after measured validation."]
+  - "Compute statistics independently for each sample and group, including the spatial domain."
+  - "Preserve biased variance, epsilon and channel-wise affine behavior."
+  - "Inferred caution: reusing batch-normalization reductions would mix independent samples and change the operator."
+acceptance: ["Check the complete operator contract before timing; retain a change only after measured validation."]
 ---
+Inferred MUSA mapping: compute per-sample per-group mean and variance with the public block-level reduction pattern, then apply the affine transform as a pointwise pass. This corpus contains no MUSA-specific numerical-semantics or kernel-implementation source for group normalization; the mapping is inferred from the public reduction and memory guidance. See RESTRUCTURE_GAPS.md #7.
 
-GroupNorm normalizes each group of channels with its own mean and variance and then applies a per-channel affine transform, so it combines a reduction phase with a pointwise phase. The public MUSA guide's reduction pattern applies: combine partial sums in registers, communicate block partials through shared memory, synchronize between stages, and write one result per block to global memory. The normalize-and-affine phase is pointwise and benefits from vectorized, coalesced access. The guide has no dedicated GroupNorm section, so the mapping from its general reduction guidance to GroupNorm statistics is an inference that must be validated numerically.
+PyTorch 2.2.0 GroupNorm requires num_channels divisible by num_groups; each group contains num_channels/num_groups channels; affine parameters are per-channel vectors of size num_channels; eps defaults to 1e-5; input/output shape (N, C, *) is preserved; variance is biased.

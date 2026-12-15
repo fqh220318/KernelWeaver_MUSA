@@ -1,6 +1,6 @@
 ---
 id: "musa-transposed_convolution"
-title: "Transposed convolution (inferred composition)"
+title: "Transposed convolution indexing"
 type: "kernel"
 knowledge_scope: "public_general"
 origin: "public_documentation"
@@ -10,16 +10,14 @@ reproducibility: "documentation"
 architectures: ["mp_22"]
 backends: ["musa"]
 operator_families: ["transposed_convolution"]
-tags: ["transposed_convolution", "convtranspose", "deconvolution"]
-priority: 62
-sources: ["source-musa-pg-ch09-gemm", "source-musa-pg-ch09-memory", "source-musa-pg-ch05-execution"]
-applicability: ["ConvTranspose1d/2d/3d and deconvolution-shaped operators; preserve output shape, padding, stride and groups from the reference."]
+tags: ["transposed_convolution"]
+priority: 85
+sources: ["source-torch-conv", "source-musa-practices"]
+applicability: ["Inferred scope: transposed convolution in the declared spatial dimensionality; the stored excerpt only covers Conv2d."]
 advice:
-  - "The cited MUSA SDK programming guide has no dedicated transposed-convolution section; treat this page as an inferred composition of its public GEMM and memory guidance."
-  - "Express the operation as a linear map/GEMM where possible and reuse the guide's GEMM tiling pattern: stage operand tiles in shared memory and accumulate each output tile in registers."
-  - "If the implementation scatters contributions instead, keep global accesses coalesced and derive the mapping from the reference's padding, stride and output-shape rules."
-  - "Do not present the inferred mapping as a measured performance result; validate it against the reference first."
-acceptance: ["Validate output shape and numerical equivalence against the reference before timing; retain a change only after measured validation."]
+  - "Inferred from PyTorch ConvTranspose2d semantics (not in the stored Conv2d excerpt): preserve transposed weight layout, groups, stride, dilation, padding and output_padding."
+  - "Inferred from PyTorch ConvTranspose2d semantics: the last parameter resolves output extent and does not append a zero-filled output border."
+  - "Inferred algorithm: derive inverse coordinates and divisibility conditions; never assume one input contributes to a disjoint output."
+acceptance: ["Check the complete operator contract before timing; retain a change only after measured validation."]
 ---
-
-The public MUSA programming guide documents convolution, GEMM tiling and memory-access rules but has no transposed-convolution section. This page records an inference: a transposed convolution is a linear operator and can reuse GEMM-shaped tiling, or it can be implemented by scattering input contributions into an output buffer. Both mappings must reproduce the reference's output shape, padding, stride and grouping. The shared-memory and coalescing rules cited here are public MUSA guidance; the mapping itself is not source-reported, so it must be validated before it is retained.
+Inferred MUSA mapping: gather all valid input contributors per output, or safely accumulate scatter contributions, then reuse the public shared-memory and coalescing guidance. Derive inverse coordinates and output extents from the current parameters. The verbatim source record keeps the contiguous PyTorch 2.2.0 convolution contract; the transposed-convolution argument and output-extent details are inferred from that contract and no MUSA-specific transposed-convolution document was found.

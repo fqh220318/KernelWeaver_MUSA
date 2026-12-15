@@ -17,18 +17,19 @@ Fail-closed rules:
 * ``index.yaml`` declares ``knowledge_scope: public_general``, ``backend: musa``
   and ``architectures: [mp_22]`` exactly.
 * Every source page points at an allow-listed, version-pinned public URL
-  (docs.mthreads.com MUSA SDK 4.3.x programming guide or the pinned
-  CV-CUDA_musa public release), carries the expected revision, and stores an
-  excerpt whose SHA256 matches the recorded value.
+  (MUSA SDK 4.3.x programming guide, PyTorch v2.2.0 API sources or the pinned
+  arXiv attention paper), carries the expected revision, and stores an excerpt
+  whose SHA256 matches the recorded value.
 * Delivered guidance (index policy, data files, wiki pages) contains no CUDA,
   cuBLAS/cuDNN, SM 86 / SM-86, PTX/ldmatrix/cp.async, Blackwell/Ada, NVIDIA,
   Ampere or Hopper marker; no task id (including ``Problem 31`` / ``Kernel
   Bench``), fixed task shape (``8x8`` / ``8*8`` / ``(8, 8)``), historical
   candidate, private path (including Windows ``C:\\Users\\...``), speed-multiple
   or repeated-measurement/percentage claim.
-* Source excerpts may quote a primary document verbatim (including its own
-  porting terminology), but only when ``verbatim_doc: true`` and the recorded
-  SHA256 verifies.  Source excerpts are provenance, never retrieval advice.
+* Source excerpts are provenance, never retrieval advice, and are scanned for
+  the same architecture-transfer markers; ``verbatim_doc: true`` and the
+  recorded SHA256 remain mandatory.  ``README.md`` and
+  ``RESTRUCTURE_GAPS.md`` are scanned for architecture-transfer markers too.
 * Every wiki page links known primary sources; operator families resolve in
   ``data/operators.yaml``; page ids are unique.
 * ``corpus.lock.json`` must match every file; any edit fails until an explicit
@@ -76,13 +77,13 @@ ALLOWED_SOURCES: tuple[tuple[str, str, str], ...] = (
     ),
     (
         "raw.githubusercontent.com",
-        "/MooreThreads/CV-CUDA_musa/release/v0.16.0-musa-public/",
-        "CV-CUDA_musa release/v0.16.0-musa-public",
+        "/pytorch/pytorch/v2.2.0/",
+        "PyTorch v2.2.0",
     ),
     (
-        "github.com",
-        "/MooreThreads/CV-CUDA_musa/blob/release/v0.16.0-musa-public/",
-        "CV-CUDA_musa release/v0.16.0-musa-public",
+        "arxiv.org",
+        "/abs/2205.14135v1",
+        "arXiv 2205.14135v1",
     ),
 )
 
@@ -130,7 +131,7 @@ _BENCHMARK_MARKER = re.compile(
 )
 
 # Architecture-transfer markers.  Substring matching is intentional so that
-# embedded uses such as ``CV_CUDA_MUSA_ARCH`` are also detected in guidance.
+# embedded uses in identifiers are also detected in guidance and source excerpts.
 _ARCH_TRANSFER = re.compile(
     r"cuda|cublas|cudnn|nvcc|tensorrt|wmma"
     r"|\bsm[.\s_-]?\d{1,3}(?:[.\s_-]?\d{1,3})?\b"
@@ -279,11 +280,15 @@ def _check_source_url(frontmatter: dict, filename: str) -> None:
         )
 
 
-def _forbid_guidance_tokens(raw: str, filename: str) -> None:
+def _forbid_arch_transfer(raw: str, filename: str, context: str) -> None:
     if _ARCH_TRANSFER.search(raw):
         raise ValueError(
-            f"{filename}: architecture-transfer marker (CUDA/SM86/NVIDIA) in delivered guidance"
+            f"{filename}: architecture-transfer marker (CUDA/SM86/NVIDIA) in {context}"
         )
+
+
+def _forbid_guidance_tokens(raw: str, filename: str) -> None:
+    _forbid_arch_transfer(raw, filename, "delivered guidance")
     if _FIXED_SHAPE.search(raw):
         raise ValueError(f"{filename}: fixed task shape in delivered guidance")
     if _SPEED_CLAIM.search(raw):
@@ -465,6 +470,7 @@ def audit_musa_corpus(path: Path | str = WIKI_ROOT, *, check_lock: bool = True) 
                 if frontmatter.get("verbatim_doc") is not True:
                     raise ValueError(f"{relative}: source record requires verbatim_doc: true")
                 _check_source_url(frontmatter, relative)
+                _forbid_arch_transfer(raw, relative, "source record")
                 digest = _sha256(_canonical_excerpt(body))
                 recorded = _normal(frontmatter.get("sha256"))
                 if digest != recorded:
@@ -506,6 +512,13 @@ def audit_musa_corpus(path: Path | str = WIKI_ROOT, *, check_lock: bool = True) 
             _forbid_guidance_tokens(raw, relative)
         else:
             raise ValueError(f"{relative}: unexpected corpus file type")
+
+    for extra in ("README.md", "RESTRUCTURE_GAPS.md"):
+        extra_path = path / extra
+        if extra_path.is_file():
+            _forbid_arch_transfer(
+                extra_path.read_text(encoding="utf-8"), extra, "corpus documentation"
+            )
 
     for page_id, page in pages.items():
         page_type = _normal(page["frontmatter"].get("type"))

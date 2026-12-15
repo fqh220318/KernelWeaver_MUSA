@@ -9,6 +9,5 @@ policy:
   global_constraints:
     - Preserve the actual operator contract, dtype, strides, state updates and numerical tolerance.
     - Use the permitted MUSA build environment and validate every generated candidate.
-    - Read shape, layout and launch geometry from the current task; do not assume a shape or a launch configuration from a page.
+    - Read shape and layout from the current task; do not assume a shape or launch geometry from a page.
     - Optimization suggestions are hypotheses, with no measured speed guarantee.
-    - This corpus is scoped to the MUSA mp_22 target; guidance for other architectures and runtimes is out of scope.

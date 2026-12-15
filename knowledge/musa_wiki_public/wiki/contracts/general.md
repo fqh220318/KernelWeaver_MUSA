@@ -1,6 +1,6 @@
 ---
 id: "musa-contract"
-title: "Contract checklist for an uncovered MUSA operator"
+title: "Contract checklist for an uncovered operator"
 type: "contract"
 knowledge_scope: "public_general"
 origin: "public_documentation"
@@ -9,16 +9,15 @@ confidence: "inferred"
 reproducibility: "documentation"
 architectures: ["mp_22"]
 backends: ["musa"]
-tags: ["contract", "checklist"]
-sources: ["source-musa-pg-ch05-execution", "source-musa-pg-ch05-async", "source-musa-pg-ch05-sync"]
+tags: ["contract"]
+sources: ["source-musa-programming", "source-musa-practices"]
 applicability: ["Any operator family for which no specialized MUSA page matched."]
 advice:
-  - "No specialized operator page matched. Derive dtype, layout, broadcasting, indexing, state updates and synchronization from the supplied task; request a primary MUSA source before inventing an algorithm."
-  - "MUSA kernel launches are asynchronous with the host; consume results only after an explicit host/device synchronization, and do not assume a barrier coordinates independent blocks."
-  - "Validate a minimal correct candidate before performance work, then measure the complete operation with consistent warmup and timing."
+  - "No specialized operator page matched. Derive semantics from the supplied task and request additional primary documentation before inventing an operator algorithm."
+  - "Kernel launches are asynchronous with the host; consume results only after an explicit synchronization."
+  - "A block barrier coordinates only its own block; independent blocks must not rely on each other's order."
 acceptance: ["Check the complete operator contract before timing; retain a change only after measured validation."]
 ---
+Check input and output dtypes, strides, broadcasting, state mutation, indexing width, aliasing and synchronization. Validate a minimal candidate before performance work. Measure the full operation with consistent warmup and timing.
 
-Check input and output dtypes, strides, broadcasting, state mutation, indexing width, aliasing and synchronization. Derive the execution configuration from the current task rather than from an example. A block barrier synchronizes only the threads of that block; independent blocks must not rely on each other's ordering.
-
-This page is a review procedure for uncovered operators, not specialized MUSA coverage. An operator with no matching specialized page must remain visible in coverage reports.
+This page supplies a review procedure, not specialized coverage. An uncovered operator must remain visible in coverage reports.

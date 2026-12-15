@@ -1,6 +1,6 @@
 ---
 id: "musa-convolution"
-title: "Convolution and im2col/GEMM lowering"
+title: "Convolution and grouped connectivity"
 type: "kernel"
 knowledge_scope: "public_general"
 origin: "public_documentation"
@@ -10,16 +10,14 @@ reproducibility: "documentation"
 architectures: ["mp_22"]
 backends: ["musa"]
 operator_families: ["convolution"]
-tags: ["convolution", "conv2d", "conv3d", "img2col", "mudnn"]
-priority: 68
-sources: ["source-musa-pg-ch09-kernel", "source-musa-pg-ch09-memory", "source-musa-pg-ch09-gemm", "source-musa-pg-ch10-mudnn"]
-applicability: ["Convolution over 1D, 2D or 3D tensors, including grouped and multi-channel forms; preserve padding, stride, dilation and layout from the reference."]
+tags: ["convolution"]
+priority: 75
+sources: ["source-torch-conv", "source-musa-practices"]
+applicability: ["Convolution with ordinary or grouped channel connectivity."]
 advice:
-  - "The framework operator layer can dispatch to the muDNN operator library; verify that the required operator and mode are supported before relying on it."
-  - "img2col expresses convolution as matrix multiplication and improves locality in the GEMM stage, at extra memory cost; a weight expansion can be prepared ahead of inference."
-  - "Stage input and weight tiles through shared memory and keep global accesses coalesced; this reduces global-memory traffic in the im2col/GEMM path."
-  - "Read padding, stride, dilation, groups and channel layout from the current reference instead of assuming a window or tile."
-acceptance: ["Validate output shape and numerical equivalence for the complete operator contract before timing; retain a change only after measured validation."]
+  - "Preserve stride, dilation, padding mode, bias and group-specific weight layout."
+  - "Derive the weight shape from out_channels, in_channels/groups and the kernel extent; do not assume an independent dense channel reduction."
+  - "The public guide presents img2col as a way to reuse matrix-multiplication tiling at the cost of extra storage; stage tiles through shared memory and keep global accesses coalesced."
+acceptance: ["Check the complete operator contract before timing; retain a change only after measured validation."]
 ---
-
-The public MUSA guide describes img2col as a step that converts a 4D feature map and weight into 2D matrices so the multiplication stage can use GEMM tiling with better data locality. Feature-map expansion happens at inference time and adds storage, so the trade-off between memory and locality must be considered. Outside img2col, convolution follows the same access rules as other kernels: coalesced global loads, shared-memory staging of tiles, and reduction of global-memory round trips. For the framework operator layer, the muDNN operator library is the documented dispatch target; its supported operators and modes must be checked before use. Every shape and layout parameter comes from the current task.
+The public MUSA guide describes img2col as a transformation that exposes the multiplication stage to GEMM tiling with better data locality; feature-map expansion happens at inference time and adds storage. Outside that transformation, the public MUSA memory guidance applies by inference: coalesced global loads, shared-memory staging of tiles and fewer global-memory round trips; confirm against the current access pattern. Derive output extents and every connectivity parameter from the current reference. Inferred: depthwise connectivity is a specialization of the grouped case when the task fixes groups=in_channels; the cited excerpt states only the groups parameter and weight shape, so verify the specialization against the reference. Library-level operator details are not covered by the cited MUSA sources; see RESTRUCTURE_GAPS.md.

@@ -1,8 +1,10 @@
 """MUSA public Wiki: provenance, isolation, identity-independence and lock controls."""
 
 from dataclasses import replace
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -172,7 +174,7 @@ class MusaWikiTests(unittest.TestCase):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
                 corpus = Path(tmp) / "musa"
                 shutil.copytree(WIKI_ROOT, corpus)
-                page = corpus / "sources/source-musa-pg-ch05-sync.md"
+                page = corpus / "sources/source-musa-programming.md"
                 raw = page.read_text(encoding="utf-8")
                 self.assertIn(original_url, raw)
                 page.write_text(raw.replace(original_url, mutated), encoding="utf-8")
@@ -184,7 +186,7 @@ class MusaWikiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             corpus = Path(tmp) / "musa"
             shutil.copytree(WIKI_ROOT, corpus)
-            page = corpus / "sources/source-musa-pg-ch05-sync.md"
+            page = corpus / "sources/source-musa-programming.md"
             raw = page.read_text(encoding="utf-8")
             page.write_text(
                 raw.replace('revision: "MUSA SDK 4.3.x"', 'revision: "MUSA SDK 5.2.0"'),
@@ -212,7 +214,7 @@ class MusaWikiTests(unittest.TestCase):
             with self.subTest(url=mutated), tempfile.TemporaryDirectory() as tmp:
                 corpus = Path(tmp) / "musa"
                 shutil.copytree(WIKI_ROOT, corpus)
-                page = corpus / "sources/source-musa-pg-ch05-sync.md"
+                page = corpus / "sources/source-musa-programming.md"
                 raw = page.read_text(encoding="utf-8")
                 page.write_text(raw.replace(original_url, mutated), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "approved, versioned primary URL"):
@@ -222,7 +224,7 @@ class MusaWikiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             corpus = Path(tmp) / "musa"
             shutil.copytree(WIKI_ROOT, corpus)
-            page = corpus / "sources/source-musa-pg-ch05-sync.md"
+            page = corpus / "sources/source-musa-programming.md"
             raw = page.read_text(encoding="utf-8")
             page.write_text(
                 raw.replace('revision: "MUSA SDK 4.3.x"', 'revision: "MUSA SDK 5.2.0"'),
@@ -296,7 +298,7 @@ class MusaWikiTests(unittest.TestCase):
             page = corpus / "wiki/operators/elementwise.md"
             raw = page.read_text(encoding="utf-8")
             page.write_text(
-                raw.replace("Elementwise operators read", "Use cudaMalloc as on SM86. Elementwise operators read"),
+                raw.replace("The public MUSA guide recommends", "Use cudaMalloc as on SM86. The public MUSA guide recommends"),
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(ValueError, "architecture-transfer"):
@@ -306,16 +308,81 @@ class MusaWikiTests(unittest.TestCase):
             shutil.copytree(WIKI_ROOT, corpus)
             page = corpus / "wiki/operators/elementwise.md"
             raw = page.read_text(encoding="utf-8")
-            page.write_text(raw.replace("Elementwise operators read", "P40 winner: Elementwise operators read"),
+            page.write_text(raw.replace("The public MUSA guide recommends", "P40 winner: The public MUSA guide recommends"),
                             encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "benchmark/task-identity"):
                 audit_musa_corpus(corpus, check_lock=False)
+
+    def test_corpus_contains_no_architecture_transfer_markers(self):
+        pattern = re.compile(
+            r"cuda|cublas|cudnn|nvcc|tensorrt|wmma"
+            r"|\bsm[.\s_-]?\d{1,3}(?:[.\s_-]?\d{1,3})?\b"
+            r"|nvidia|ampere|hopper|blackwell|\bada\b|ptx|ldmatrix|cp\.async",
+            re.IGNORECASE,
+        )
+        for path in sorted(WIKI_ROOT.rglob("*")):
+            if path.suffix not in {".md", ".yaml", ".json"}:
+                continue
+            with self.subTest(file=path.relative_to(WIKI_ROOT).as_posix()):
+                self.assertNotRegex(path.read_text(encoding="utf-8"), pattern)
+
+    def test_source_excerpt_is_scanned_for_architecture_markers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / "musa"
+            shutil.copytree(WIKI_ROOT, corpus)
+            page = corpus / "sources/source-scan-algorithm.md"
+            raw = page.read_text(encoding="utf-8")
+            recorded = yaml.safe_load(raw.split("---")[1])["sha256"]
+            tampered = raw.replace("#include <stdio.h>", "#include <stdio.h> // cuda")
+            body = tampered.split("---", 2)[2]
+            digest = hashlib.sha256((body.strip() + "\n").encode("utf-8")).hexdigest()
+            page.write_text(tampered.replace(recorded, digest), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "architecture-transfer"):
+                audit_musa_corpus(corpus, check_lock=False)
+
+    def test_readme_and_gaps_are_scanned_for_architecture_markers(self):
+        for name in ("README.md", "RESTRUCTURE_GAPS.md"):
+            with self.subTest(file=name), tempfile.TemporaryDirectory() as tmp:
+                corpus = Path(tmp) / "musa"
+                shutil.copytree(WIKI_ROOT, corpus)
+                target = corpus / name
+                target.write_text(
+                    target.read_text(encoding="utf-8") + "\nNVIDIA note\n", encoding="utf-8"
+                )
+                with self.assertRaisesRegex(ValueError, "architecture-transfer"):
+                    audit_musa_corpus(corpus, check_lock=False)
+
+    def test_musa_engine_rejects_cuda_corpus_scan_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            corpus = Path(tmp) / "musa"
+            shutil.copytree(WIKI_ROOT, corpus)
+            page = corpus / "sources/source-scan-algorithm.md"
+            raw = page.read_text(encoding="utf-8")
+            page.write_text(
+                raw.replace(
+                    "https://docs.mthreads.com/musa-sdk/version-4.3.x/programming_guide/Chapter05/",
+                    "https://developer.nvidia.com/gpugems/gpugems3/part-vi-gpu-computing/chapter-39-parallel-prefix-sum-scan-cuda",
+                ).replace(
+                    'revision: "MUSA SDK 4.3.x"',
+                    'revision: "GPU Gems 3, chapter 39 (2007)"',
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "approved, versioned primary URL"):
+                PublicKernelWiki(corpus, target_arch=TARGET_ARCH)
+
+    def test_cuda_corpus_still_loads_as_negative_control(self):
+        from src.knowledge.public_wiki import audit_public_corpus
+
+        result = audit_public_corpus(OLD_CORPUS)
+        self.assertEqual(result["scope"], "public_general")
+        self.assertGreater(result["pages"], 0)
 
     def test_unlisted_source_url_and_tampered_excerpt_are_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             corpus = Path(tmp) / "musa"
             shutil.copytree(WIKI_ROOT, corpus)
-            page = corpus / "sources/source-musa-pg-ch05-sync.md"
+            page = corpus / "sources/source-musa-programming.md"
             raw = page.read_text(encoding="utf-8")
             page.write_text(
                 raw.replace(
@@ -329,7 +396,7 @@ class MusaWikiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             corpus = Path(tmp) / "musa"
             shutil.copytree(WIKI_ROOT, corpus)
-            page = corpus / "sources/source-musa-pg-ch05-sync.md"
+            page = corpus / "sources/source-musa-programming.md"
             page.write_text(page.read_text(encoding="utf-8") + "\nAppended sentence.\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "SHA256"):
                 audit_musa_corpus(corpus, check_lock=False)
@@ -337,11 +404,13 @@ class MusaWikiTests(unittest.TestCase):
     def test_architecture_is_mp_22_and_matches_profiles_when_present(self):
         index = yaml.safe_load((WIKI_ROOT / "index.yaml").read_text(encoding="utf-8"))
         self.assertEqual(index["architectures"], [TARGET_ARCH])
-        architecture_data = yaml.safe_load(
-            (WIKI_ROOT / "data/architectures.yaml").read_text(encoding="utf-8")
-        )
-        self.assertEqual(architecture_data["mp_22"]["product"], "MTT S4000")
-        self.assertEqual(architecture_data["mp_22"]["capability"], [2, 2])
+        # Upstream has no data/architectures.yaml; the evidence chain is folded
+        # into the corpus README and recorded in RESTRUCTURE_GAPS.md.
+        self.assertFalse((WIKI_ROOT / "data/architectures.yaml").exists())
+        readme = (WIKI_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("MTT S4000", readme)
+        self.assertIn("mp_22", readme)
+        self.assertTrue((WIKI_ROOT / "RESTRUCTURE_GAPS.md").is_file())
         profile_check = audit_profiles(WIKI_ROOT)
         if not profile_check["profiles"]:
             self.skipTest(
@@ -350,6 +419,44 @@ class MusaWikiTests(unittest.TestCase):
             )
         for row in profile_check["profiles"]:
             self.assertEqual(row["operator_memory_target_arch"], TARGET_ARCH)
+
+    def test_upstream_structure_and_source_taxonomy(self):
+        operator_pages = sorted(
+            path.stem for path in (WIKI_ROOT / "wiki/operators").glob("*.md")
+        )
+        self.assertEqual(
+            operator_pages,
+            sorted([
+                "attention", "avgpool", "batchnorm", "convolution", "cross_entropy",
+                "elementwise", "groupnorm", "layernorm", "matmul", "maxpool",
+                "reduction", "rmsnorm", "scan", "softmax", "transposed_convolution",
+            ]),
+        )
+        sources = {
+            yaml.safe_load(
+                (WIKI_ROOT / "sources" / path.name).read_text(encoding="utf-8").split("---")[1]
+            )["id"]
+            for path in (WIKI_ROOT / "sources").glob("*.md")
+        }
+        self.assertEqual(len(sources), 13)
+        expected = {
+            "source-musa-programming", "source-musa-practices", "source-musa-libraries",
+            "source-flashattention", "source-scan-algorithm",
+            "source-torch-activation", "source-torch-batchnorm", "source-torch-conv",
+            "source-torch-loss", "source-torch-norm", "source-torch-ops",
+            "source-torch-pool", "source-torch-sdpa",
+        }
+        self.assertEqual(sources, expected)
+        urls = "\n".join(
+            (WIKI_ROOT / "sources" / path.name).read_text(encoding="utf-8")
+            for path in (WIKI_ROOT / "sources").glob("*.md")
+        )
+        self.assertIn("raw.githubusercontent.com/pytorch/pytorch/v2.2.0/", urls)
+        self.assertIn("arxiv.org/abs/2205.14135v1", urls)
+        self.assertIn("docs.mthreads.com/musa-sdk/version-4.3.x/programming_guide/", urls)
+        self.assertNotIn("developer.nvidia.com", urls)
+        self.assertNotIn("gpugems", urls.lower())
+        self.assertFalse((WIKI_ROOT / "data/architectures.yaml").exists())
 
     def test_audit_cli_returns_nonzero_for_changed_corpus(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -367,24 +474,50 @@ class MusaWikiTests(unittest.TestCase):
 
     def test_each_operator_page_is_reachable_from_its_api(self):
         cases = {
-            "musa-matmul": "import torch\ndef f(a, b): return torch.matmul(a, b)",
-            "musa-elementwise": "import torch\ndef f(x): return torch.relu(x)",
+            "musa-attention": (
+                "import torch\nimport torch.nn.functional as F\n"
+                "def f(q, k, v): return F.scaled_dot_product_attention(q, k, v)"
+            ),
+            "musa-avgpool": (
+                "import torch.nn.functional as F\n"
+                "def f(x): return F.avg_pool2d(x, 2)"
+            ),
+            "musa-batchnorm": (
+                "import torch.nn as nn\n"
+                "def f(x): return nn.BatchNorm2d(3)(x)"
+            ),
             "musa-convolution": (
                 "import torch.nn.functional as F\n"
                 "def f(x, w): return F.conv2d(x, w)"
             ),
-            "musa-transposed_convolution": (
+            "musa-cross_entropy": (
                 "import torch.nn.functional as F\n"
-                "def f(x, w): return F.conv_transpose2d(x, w)"
+                "def f(x, y): return F.cross_entropy(x, y)"
             ),
-            "musa-pooling": (
+            "musa-elementwise": "import torch\ndef f(x): return torch.relu(x)",
+            "musa-groupnorm": (
+                "import torch.nn.functional as F\n"
+                "def f(x, w, b): return F.group_norm(x, 2, w, b)"
+            ),
+            "musa-layernorm": (
+                "import torch.nn.functional as F\n"
+                "def f(x, w, b): return F.layer_norm(x, (4,), w, b)"
+            ),
+            "musa-matmul": "import torch\ndef f(a, b): return torch.matmul(a, b)",
+            "musa-maxpool": (
                 "import torch.nn.functional as F\n"
                 "def f(x): return F.max_pool2d(x, 2)"
             ),
             "musa-reduction": "import torch\ndef f(x): return torch.sum(x)",
-            "musa-groupnorm": (
+            "musa-rmsnorm": (
                 "import torch.nn.functional as F\n"
-                "def f(x, w, b): return F.group_norm(x, 2, w, b)"
+                "def f(x, w): return F.rms_norm(x, (4,), w)"
+            ),
+            "musa-scan": "import torch\ndef f(x): return torch.cumsum(x, dim=1)",
+            "musa-softmax": "import torch\ndef f(x): return torch.softmax(x, dim=-1)",
+            "musa-transposed_convolution": (
+                "import torch.nn.functional as F\n"
+                "def f(x, w): return F.conv_transpose2d(x, w)"
             ),
         }
         for page_id, code in cases.items():
@@ -409,7 +542,7 @@ class MusaWikiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             corpus = Path(tmp) / "musa"
             shutil.copytree(WIKI_ROOT, corpus)
-            page = corpus / "sources/source-musa-pg-ch05-sync.md"
+            page = corpus / "sources/source-musa-programming.md"
             raw = page.read_text(encoding="utf-8")
             page.write_text(
                 raw.replace("/musa-sdk/version-4.3.x/", "/musa-sdk/version-5.2.0/"),

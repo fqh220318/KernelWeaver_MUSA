@@ -1,6 +1,6 @@
 ---
-id: "source-musa-pg-ch07-mublas"
-title: "MUSA 编程指南 4.3.x 第 7 章：muBLAS 线性代数库（节选）"
+id: "source-musa-libraries"
+title: "MUSA math acceleration library: muBLAS (verbatim excerpt)"
 type: "source"
 knowledge_scope: "public_general"
 origin: "public_documentation"
@@ -9,11 +9,9 @@ confidence: "source-reported"
 reproducibility: "documentation"
 url: "https://docs.mthreads.com/musa-sdk/version-4.3.x/programming_guide/Chapter07/"
 revision: "MUSA SDK 4.3.x"
-fetched_on: "2026-12-11"
+fetched_on: "2026-12-13"
 verbatim_doc: true
 sha256: "e8fe8ab329dd3c5d13d2411034fa247f47b764402c653e58bf57c8d97d6e0538"
-excerpt_start: 17
-excerpt_end: 33
 ---
 # 7. MUSA数学加速库
 

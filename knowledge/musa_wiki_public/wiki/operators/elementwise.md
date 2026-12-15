@@ -1,6 +1,6 @@
 ---
 id: "musa-elementwise"
-title: "Elementwise and activation functions"
+title: "Elementwise activation expressions"
 type: "kernel"
 knowledge_scope: "public_general"
 origin: "public_documentation"
@@ -10,16 +10,14 @@ reproducibility: "documentation"
 architectures: ["mp_22"]
 backends: ["musa"]
 operator_families: ["elementwise"]
-tags: ["elementwise", "activation", "elu", "leaky_relu", "gelu", "relu", "sigmoid", "tanh"]
-priority: 54
-sources: ["source-musa-pg-ch09-kernel", "source-musa-pg-ch09-memory", "source-musa-pg-ch05-execution"]
-applicability: ["Pointwise activations and fused pointwise chains (ELU, LeakyReLU, GELU, ReLU, sigmoid, tanh) whose output shape equals the input shape."]
+tags: ["elementwise"]
+priority: 40
+sources: ["source-torch-activation", "source-musa-practices"]
+applicability: ["Elementwise expressions including activation compositions; inspect broadcasting and aliasing."]
 advice:
-  - "Pointwise work is memory-bound: vectorize reads of adjacent elements and keep thread-to-element mapping coalesced."
-  - "Reduce divergent branches; where the operator semantics permit, a conditional expression can replace if/else and keep a warp on one path."
-  - "Launch enough warps to hide memory latency, but derive block size from the warp size and per-block resource limits instead of copying an example."
-  - "Preserve the activation's exact parameter semantics (for example the negative slope) from the reference program."
-acceptance: ["Validate the pointwise contract and dtype promotion before timing; retain a change only after measured validation."]
+  - "Keep slopes, approximation modes and in-place requirements; confirm dtype and out behavior against the reference program."
+  - "SiLU is the input multiplied by its sigmoid."
+  - "Vectorize adjacent element reads and keep thread-to-element mapping coalesced; reduce divergent branches where the expression permits."
+acceptance: ["Check the complete operator contract before timing; retain a change only after measured validation."]
 ---
-
-Elementwise operators read each element, apply a scalar function and write the result; arithmetic intensity is low, so memory access dominates. The public MUSA guide recommends vectorized reads so each thread fetches several adjacent elements, coalesced access so consecutive threads touch consecutive addresses, and reduced branch divergence. Registers and shared memory are not needed for a pure pointwise pass, but the launch geometry still has to respect the device's per-block limits. Do not fuse across an operator boundary unless the fused result preserves the reference contract within the evaluation tolerance.
+The public MUSA guide recommends vectorized reads, coalesced access and fewer divergent branches. Implementation inference: a pure pointwise pass has no inter-thread data reuse, so shared-memory staging is not indicated by the cited contracts; the launch geometry still has to respect the per-block resource limits. Evaluate fusion only within the permitted expression, handle remainders for vectorized access, and preserve the exact activation contract from the reference program.
